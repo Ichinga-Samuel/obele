@@ -512,6 +512,12 @@ class ForeignKeyField(Field):
 
 	    post.author = user_instance  # stores PK, caches instance
 	    post.author = 3              # stores raw PK
+
+	`to` may also be a string, resolved lazily so models can reference each
+	other before both are defined.  A bare `"User"` works when exactly one
+	registered model has that name; when several modules define a model of
+	the same name, use the qualified form `"myapp.models:User"` (or
+	`"myapp.models.User"`).
 	"""
 
 	sql_type = "INTEGER"
@@ -573,12 +579,9 @@ class ForeignKeyField(Field):
 		"""Resolve and cache the target `Model` class, looking up string references in the registry."""
 		if self._related_model is None:
 			if isinstance(self.to, str):
-				from .model import _model_registry
+				from .model import _lookup_model
 
-				model = _model_registry.get(self.to)
-				if model is None:
-					raise FieldValidationError(f"Model '{self.to}' not found in registry")
-				self._related_model = model
+				self._related_model = _lookup_model(self.to)
 			else:
 				self._related_model = self.to
 		return self._related_model

@@ -23,7 +23,49 @@ from .signals import post_create, post_delete, post_save, pre_create, pre_delete
 from .sql import validate_identifier
 
 # Global registry so ForeignKeyField can resolve string references lazily.
+# Keyed by "module:ClassName" so same-named models in different modules coexist
+# instead of silently overwriting one another.
 _model_registry: dict[str, type[Model]] = {}
+
+
+def _model_key(model_cls: type[Model]) -> str:
+	"""Return the registry key for `model_cls` as `module:ClassName`."""
+	return f"{model_cls.__module__}:{model_cls.__name__}"
+
+
+def _lookup_model(ref: str) -> type[Model]:
+	"""Resolve a string model reference against the registry.
+
+	Accepts a bare class name (`"User"`) or a module-qualified name in
+	either `"package.module:User"` or `"package.module.User"` form.
+
+	Raises:
+	    FieldValidationError: If `ref` matches no registered model, or if a
+	        bare name is registered in more than one module.
+	"""
+	if ":" in ref:
+		module_name, _, class_name = ref.partition(":")
+	elif "." in ref:
+		module_name, _, class_name = ref.rpartition(".")
+	else:
+		module_name, class_name = "", ref
+
+	if module_name:
+		model = _model_registry.get(f"{module_name}:{class_name}")
+		if model is None:
+			raise FieldValidationError(f"Model '{ref}' not found in registry")
+		return model
+
+	matches = [model for model in _model_registry.values() if model.__name__ == class_name]
+	if not matches:
+		raise FieldValidationError(f"Model '{ref}' not found in registry")
+	if len(matches) > 1:
+		candidates = ", ".join(sorted(_model_key(model) for model in matches))
+		raise FieldValidationError(
+			f"Model reference '{ref}' is ambiguous; it matches {candidates}. Use the module-qualified form, e.g. 'package.module:{class_name}'."
+		)
+	return matches[0]
+
 
 # QuerySet methods reachable directly on the model class (`User.filter(...)`).
 _QUERYSET_PROXY = frozenset(
@@ -263,7 +305,7 @@ class MetaModel(type):
 			cls._check_constraints = getattr(cls, "check_constraints", [])
 
 		if cls_name != "Model":
-			_model_registry[cls_name] = cls
+			_model_registry[_model_key(cls)] = cls
 			_register_reverse_relations()
 		return cls
 

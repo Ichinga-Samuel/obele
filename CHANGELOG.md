@@ -17,6 +17,19 @@ Packaging and hardening release. No API changes.
   `JSONField` or `KVStore(..., serializer="json")` for data you do not
   control. See the Security section in the README.
 
+### Fixed - model registry
+
+- Models were registered under their bare class name, so two models with
+  the same name in different modules silently overwrote each other: the
+  first became unreachable and string foreign keys pointing at it
+  resolved to the wrong class. The registry is now keyed by
+  `module:ClassName`, so same-named models coexist.
+- A string `ForeignKeyField(to=...)` still accepts a bare `"User"` when
+  exactly one registered model has that name. When several do, it now
+  raises a `FieldValidationError` naming the candidates instead of
+  silently picking one. Use the qualified form -
+  `to="myapp.models:User"` or `to="myapp.models.User"` - to disambiguate.
+
 ### Added
 
 - `obele.__version__`, now the single source of truth for the release
