@@ -45,6 +45,10 @@ Packaging and hardening release. No API changes.
   `dependency-groups` version had it, so the CI job installing `.[dev]`
   could not lint. The two are now in sync.
 - `[tool.ruff] src` pointed at a non-existent `src/` directory.
+- License metadata now uses the PEP 639 form (`license = "MIT"` plus
+  `license-files`), replacing the deprecated `{text = "MIT"}` table and
+  the deprecated `License :: OSI Approved` classifier. Requires
+  `setuptools>=77`, which the build-system pin now reflects.
 - Cleared 48 lint findings and reformatted 7 files that had drifted from
   `ruff format`.
 

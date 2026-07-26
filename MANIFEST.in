@@ -9,6 +9,3 @@ include obele/py.typed
 # conftest.py on its own, which left the packaged tests uncollectable).
 recursive-include tests *.py
 recursive-include docs *.md
-
-global-exclude *.py[cod]
-global-exclude __pycache__
