@@ -206,7 +206,9 @@ def _register_reverse_relations() -> None:
 
 			existing = getattr(related_model, accessor_name, None)
 			if existing is not None and not isinstance(existing, ReverseRelationDescriptor):
-				raise ValueError(f"Cannot register reverse relation '{accessor_name}' on {related_model.__name__}: attribute already exists")
+				raise ValueError(
+					f"Cannot register reverse relation '{accessor_name}' on {related_model.__name__}: attribute already exists"
+				)
 
 			descriptor = ReverseRelationDescriptor(source_model, field_name, accessor_name)
 			setattr(related_model, accessor_name, descriptor)
@@ -509,8 +511,9 @@ class Model(metaclass=MetaModel):
 			conn.execute(cls._create_table_sql(if_not_exists=False))
 			if insert_columns:
 				conn.execute(
-				f"INSERT INTO {cls.table_name} ({', '.join(insert_columns)}) SELECT {', '.join(select_expressions)} FROM {temp_table}",
-					params,)
+					f"INSERT INTO {cls.table_name} ({', '.join(insert_columns)}) SELECT {', '.join(select_expressions)} FROM {temp_table}",
+					params,
+				)
 			conn.execute(f"DROP TABLE {temp_table}")
 			for sql in cls._create_index_sqls():
 				conn.execute(sql)
@@ -892,6 +895,7 @@ class Model(metaclass=MetaModel):
 	def _queryset(cls) -> QuerySet:
 		"""Return a fresh QuerySet for this model (override to scope defaults)."""
 		return QuerySet(cls)
+
 
 def _toposort_models(models: Sequence[type[Model]]) -> list[type[Model]]:
 	"""Order models so FK targets come before the models referencing them."""

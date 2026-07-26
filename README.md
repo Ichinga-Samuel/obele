@@ -150,6 +150,19 @@ await settings.aset("feature:search", True)
 enabled = await settings.aget("feature:search")
 ```
 
+## Security
+
+Obele builds SQL with bound parameters and validates every identifier it
+interpolates (table, column, pragma, and annotation names), so ordinary
+queries are safe against injection. Two features deserve care:
+
+- `PickleField` and the `KVStore` default `"auto"` serializer fall back to
+  `pickle`, and reading those values deserializes them - which executes
+  code. Point them only at databases you control. Use `JSONField` or
+  `KVStore(..., serializer="json")` when the data may come from elsewhere.
+- `RawSQL` and `Database.execute()` pass your SQL through verbatim. Bind
+  user input as parameters rather than formatting it into the string.
+
 ## Documentation
 
 - [User Guide](docs/user_guide.md)

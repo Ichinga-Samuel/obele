@@ -1,24 +1,18 @@
 """Tests for features introduced in the 0.2 rewrite."""
 
-import datetime
-
 import pytest
-
-import obele
 from obele import (
-	Database,
-	Model,
-	TextField,
-	IntegerField,
-	DateTimeField,
-	ForeignKeyField,
-	KVStore,
-	F,
-	Value,
 	Count,
-	Q,
+	Database,
+	DateTimeField,
+	F,
 	FieldValidationError,
+	ForeignKeyField,
+	IntegerField,
+	KVStore,
+	Model,
 	RecordNotFoundError,
+	TextField,
 	create_all,
 	drop_all,
 	registered_models,
@@ -98,7 +92,7 @@ class TestFArithmetic:
 		assert Book.get_by_pk(b.pk).views == 17
 
 	def test_combined_expression_in_filter(self):
-		a = Author.create(name="A", score=10)
+		Author.create(name="A", score=10)
 		Author.create(name="B", score=3)
 		found = Author.filter(score__gte=F("score") * 0 + 10).all()
 		assert [x.name for x in found] == ["A"]

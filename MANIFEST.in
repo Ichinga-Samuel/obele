@@ -1,0 +1,14 @@
+include LICENSE
+include README.md
+include CHANGELOG.md
+include CONTRIBUTING.md
+include mkdocs.yml
+include obele/py.typed
+
+# Ship a runnable test suite in the sdist (setuptools does not pick up
+# conftest.py on its own, which left the packaged tests uncollectable).
+recursive-include tests *.py
+recursive-include docs *.md
+
+global-exclude *.py[cod]
+global-exclude __pycache__

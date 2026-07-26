@@ -3,30 +3,28 @@
 import datetime
 import enum
 import ipaddress
+
 import pytest
 from obele import (
-	Database,
-	Model,
-	TextField,
-	IntegerField,
-	BooleanField,
-	ForeignKeyField,
-	EnumField,
-	TimeField,
-	SlugField,
-	EmailField,
-	PickleField,
-	IPAddressField,
-	TimestampMixin,
-	SoftDeleteMixin,
-	Page,
 	CursorPage,
-	SearchIndex,
-	pre_save,
-	post_save,
-	receiver,
+	Database,
+	EmailField,
+	EnumField,
 	FieldValidationError,
+	IntegerField,
 	IntegrityError,
+	IPAddressField,
+	Model,
+	Page,
+	PickleField,
+	SearchIndex,
+	SlugField,
+	SoftDeleteMixin,
+	TextField,
+	TimeField,
+	TimestampMixin,
+	post_save,
+	pre_save,
 )
 
 

@@ -81,7 +81,7 @@ def paginate_queryset(queryset: Any, *, page: int = 1, per_page: int = 20) -> Pa
 
 
 def cursor_paginate_queryset(
-		queryset: Any, *, per_page: int = 20, cursor_field: str = "", after: Any = None, before: Any = None
+	queryset: Any, *, per_page: int = 20, cursor_field: str = "", after: Any = None, before: Any = None
 ) -> CursorPage:
 	"""Cursor-based pagination; efficient for large datasets.
 

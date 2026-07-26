@@ -135,6 +135,7 @@ class _TxnState:
 
 class _NullGate:
 	"""No-op async context manager used when write gating is unnecessary."""
+
 	async def __aenter__(self) -> None:
 		"""Enter the gate without acquiring anything."""
 		return None

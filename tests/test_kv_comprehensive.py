@@ -1,12 +1,9 @@
 """Comprehensive tests for KVStore: all features, edge cases, and boundary conditions."""
 
-import math
-import pickle
 import time
 
 import pytest
-
-from obele import Database, KVStore
+from obele import KVStore
 from obele.kv import KV
 
 

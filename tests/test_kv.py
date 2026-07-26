@@ -1,7 +1,7 @@
 """Tests for KVStore: prefix, scan, stats, TTL, atomic ops."""
 
 import pytest
-from obele import Database, KVStore
+from obele import KVStore
 
 
 @pytest.fixture

@@ -729,6 +729,12 @@ class PickleField(Field):
 
 	class Task(Model):
 	    metadata = PickleField(nullable=True)
+
+	Security:
+	    Reading this field unpickles whatever bytes the column holds, and
+	    `pickle` executes code during deserialization.  Only use it on
+	    databases you fully control.  For data that may be written by
+	    another party, use `JSONField` instead.
 	"""
 
 	sql_type = "BLOB"

@@ -57,6 +57,7 @@ _LIKE_PATTERNS: dict[str, str] = {
 	"iexact": "{v}",
 }
 
+
 def _escape_like(value: str) -> str:
 	"""Escape `%`, `_`, and `\\` for LIKE patterns."""
 	return (
@@ -949,7 +950,9 @@ class QuerySet:
 		set_params: list[Any] = []
 		for key, value in kwargs.items():
 			field_obj = self.model_cls._fields.get(key)
-			col = field_obj.column_name if field_obj else key
+			# Names that are not model fields are used as raw column names, so they
+			# must be checked before being interpolated into the SET clause.
+			col = field_obj.column_name if field_obj else validate_identifier(key, kind="update column")
 			if isinstance(value, (Expression, QuerySet)):
 				expr_sql, expr_params = self._coerce_expression(value).as_sql(self)
 				set_parts.append(f"{col} = {expr_sql}")
@@ -1142,6 +1145,7 @@ class QuerySet:
 		self._join_map[path] = join_spec
 		self._join_specs.append(join_spec)
 		return join_spec
+
 
 def _compile_in(qs: QuerySet, col: str, field_obj: Any, value: Any) -> tuple[str, list[Any]]:
 	"""Compile an `in` lookup, supporting subqueries and iterables of values."""

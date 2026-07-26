@@ -2,30 +2,22 @@
 
 import pytest
 from obele import (
-	Database,
-	Model,
-	TextField,
-	IntegerField,
-	RealField,
 	BooleanField,
-	ForeignKeyField,
-	JSONField,
-	DateTimeField,
-	Q,
-	F,
-	Value,
-	Func,
-	RawSQL,
-	Subquery,
 	Count,
-	Sum,
-	Avg,
-	Min,
-	Max,
-	QuerySet,
-	RecordNotFoundError,
+	F,
+	ForeignKeyField,
+	IntegerField,
+	Model,
 	MultipleResultsError,
-	FieldValidationError,
+	Q,
+	QuerySet,
+	RawSQL,
+	RealField,
+	RecordNotFoundError,
+	Subquery,
+	Sum,
+	TextField,
+	Value,
 )
 
 
@@ -310,7 +302,7 @@ class TestExpressions:
 
 	def test_subquery_in_filter(self):
 		a1 = QAuthor.create(name="Alice", age=30)
-		a2 = QAuthor.create(name="Bob", age=25)
+		QAuthor.create(name="Bob", age=25)
 		QBook.create(title="B1", pages=100, author=a1)
 		# Find authors who have books
 		book_author_ids = QBook.values_list("author", flat=True)
@@ -484,6 +476,12 @@ class TestQuerySetMethods:
 		updated = QAuthor.filter(age__lt=15).update(age=99)
 		assert updated == 1
 		assert QAuthor.get(name="A").age == 99
+
+	def test_update_rejects_non_identifier_column(self):
+		QAuthor.create(name="A", age=10)
+		with pytest.raises(ValueError, match="update column"):
+			QAuthor.filter(name="A").update(**{"age = 0, name": "pwned"})
+		assert QAuthor.get(name="A").age == 10
 
 	def test_bulk_delete(self):
 		QAuthor.create(name="A")

@@ -15,21 +15,19 @@ Covers:
 import datetime
 
 import pytest
-
 from obele import (
-	Database,
-	Model,
-	TextField,
-	IntegerField,
-	ForeignKeyField,
-	BooleanField,
-	TimestampMixin,
-	SoftDeleteMixin,
-	SearchIndex,
-	KVStore,
-	Page,
 	CursorPage,
+	Database,
+	ForeignKeyField,
+	IntegerField,
+	KVStore,
+	Model,
+	Page,
 	RecordNotFoundError,
+	SearchIndex,
+	SoftDeleteMixin,
+	TextField,
+	TimestampMixin,
 )
 
 
@@ -459,6 +457,7 @@ class TestAsyncReverseRelation:
 	async def test_acount_related_zero(self):
 		user = AsyncUser.create(name="Eve")
 		assert await user.posts.acount() == 0
+
 
 class TestAsyncSearchIndex:
 	@pytest.fixture(autouse=True)

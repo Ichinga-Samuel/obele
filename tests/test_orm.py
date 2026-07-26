@@ -1,27 +1,7 @@
 """Tests for core ORM: CRUD, dirty tracking, queries, aggregations."""
 
 import pytest
-from obele import (
-	Database,
-	Model,
-	TextField,
-	IntegerField,
-	RealField,
-	BooleanField,
-	DateTimeField,
-	JSONField,
-	ForeignKeyField,
-	Q,
-	F,
-	Count,
-	Sum,
-	Avg,
-	Min,
-	Max,
-	FieldValidationError,
-	RecordNotFoundError,
-	IntegrityError,
-)
+from obele import BooleanField, Database, ForeignKeyField, IntegerField, JSONField, Model, Q, RealField, RecordNotFoundError, TextField
 
 
 class User(Model):
@@ -84,13 +64,13 @@ class TestCRUD:
 
 	def test_refresh(self):
 		u = User.create(name="Eve", age=20)
-		Database.execute(f"UPDATE users SET name = 'Eva' WHERE id = ?", [u.id])
+		Database.execute("UPDATE users SET name = 'Eva' WHERE id = ?", [u.id])
 		u.refresh()
 		assert u.name == "Eva"
 
 	def test_upsert(self):
 		u = User.create(name="Frank", age=40)
-		u2 = User.upsert(id=u.id, name="Franklin", age=40)
+		User.upsert(id=u.id, name="Franklin", age=40)
 		assert User.count() == 1
 		assert User.get(id=u.id).name == "Franklin"
 

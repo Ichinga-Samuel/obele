@@ -84,6 +84,7 @@ def _prefix_upper(prefix: str) -> str | None:
 @dataclass(frozen=True, slots=True)
 class _EncodedKey:
 	"""A key encoded for storage: lookup blob, format tag, payload, and sortable columns."""
+
 	lookup_key: bytes
 	key_format: str
 	key_payload: bytes
@@ -96,6 +97,7 @@ class _EncodedKey:
 @dataclass(frozen=True, slots=True)
 class _EncodedValue:
 	"""A value encoded for storage: its format tag and serialized payload."""
+
 	value_format: str
 	value_payload: bytes
 
@@ -137,6 +139,14 @@ class KVStore(MutableMapping[Any, Any]):
 	        `"json"`, `"pickle"`, or a `(dumps, loads)` callable pair.
 	    namespace: Optional prefix isolating multiple logical stores in
 	        one table.
+
+	Security:
+	    The default `"auto"` serializer falls back to `pickle` for values
+	    JSON cannot represent, and reading such a value unpickles it -
+	    which executes code.  Keys are pickled too when
+	    `enforce_key_type=False`.  Only point a store at a database file
+	    you fully control; pass `serializer="json"` to guarantee that
+	    nothing is ever unpickled.
 	"""
 
 	def __init__(
@@ -594,8 +604,13 @@ class KVStore(MutableMapping[Any, Any]):
 			self.set(key, new_value, ttl=ttl)
 			return True
 
-	def set_many(self, items: Mapping[Any, Any] | Iterable[tuple[Any, Any]], *, serializer: SerializerMode | None = None,
-				 ttl: float | int | None = None,) -> None:
+	def set_many(
+		self,
+		items: Mapping[Any, Any] | Iterable[tuple[Any, Any]],
+		*,
+		serializer: SerializerMode | None = None,
+		ttl: float | int | None = None,
+	) -> None:
 		"""Insert or replace many pairs in one statement."""
 		pairs = list(items.items() if isinstance(items, Mapping) else items)
 		if not pairs:
@@ -684,7 +699,7 @@ class KVStore(MutableMapping[Any, Any]):
 				return {} if return_type == "dict" else ()
 
 		column = _SORTABLE_COLUMNS[self._resolved_key_format]
-		where = [f"namespace = ?", "key_format = ?", _NOT_EXPIRED]
+		where = ["namespace = ?", "key_format = ?", _NOT_EXPIRED]
 		params: list[Any] = [self._namespace, self._resolved_key_format, self._now()]
 		for bound, op in ((start, ">="), (stop, "<")):
 			if bound is not None:

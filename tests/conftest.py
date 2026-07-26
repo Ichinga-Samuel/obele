@@ -1,7 +1,6 @@
 """Shared test fixtures and configuration for obele tests."""
 
 import pytest
-
 from obele import Database
 
 

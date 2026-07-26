@@ -1,5 +1,55 @@
 # Changelog
 
+## 1.0.2 (2026-07-26)
+
+Packaging and hardening release. No API changes.
+
+### Security
+
+- `QuerySet.update()` interpolated any keyword that was not a model field
+  directly into the `SET` clause as a raw column name. Such names are now
+  validated as SQLite identifiers, closing an injection path for callers
+  that build update kwargs from external input
+  (`qs.update(**untrusted_dict)`). Passing a real column name that is not
+  a declared field still works.
+- Documented that `PickleField` and the `KVStore` default `"auto"`
+  serializer deserialize with `pickle`, which executes code. Use
+  `JSONField` or `KVStore(..., serializer="json")` for data you do not
+  control. See the Security section in the README.
+
+### Added
+
+- `obele.__version__`, now the single source of truth for the release
+  version (`pyproject.toml` reads it from `obele._identity`).
+- `MANIFEST.in`, so the sdist ships `LICENSE`, `CHANGELOG.md`,
+  `CONTRIBUTING.md`, the docs, and a *runnable* test suite - previously
+  the packaged `tests/` directory was missing `conftest.py` and could not
+  be collected.
+
+### Fixed
+
+- `pyproject.toml` declared a `dev` extra without `ruff` while the
+  `dependency-groups` version had it, so the CI job installing `.[dev]`
+  could not lint. The two are now in sync.
+- `[tool.ruff] src` pointed at a non-existent `src/` directory.
+- Cleared 48 lint findings and reformatted 7 files that had drifted from
+  `ruff format`.
+
+### Changed
+
+- CI now runs `ruff check` and `ruff format --check`, tests on Linux,
+  Windows, and macOS against Python 3.13 and 3.14, runs
+  `twine check --strict` on the built artifacts, and refuses to publish
+  when the git tag does not match `obele.__version__`.
+
+## 1.0.1 (2026-07-13)
+
+Documentation and tooling release. No library behavior changed.
+
+- Applied `ruff format` across the codebase and expanded API docstrings.
+- Removed generated internal documentation from `docs/`.
+- Fixed development dependencies and the CI/docs workflows.
+
 ## 1.0.0 (2026-07-12)
 
 Major rewrite focused on correctness, features, efficiency, and a much
