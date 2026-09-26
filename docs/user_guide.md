@@ -301,7 +301,16 @@ next_page = Product.order_by("id").cursor_paginate(
     per_page=20,
     after=page.end_cursor,
 )
+
+previous_page = Product.order_by("id").cursor_paginate(
+    per_page=20,
+    before=next_page.start_cursor,
+)
 ```
+
+The cursor field must be the leading `order_by()` field. Ascending and
+descending traversal are both supported. Pass either `after` or `before`, not
+both; backward pages are returned in the queryset's original display order.
 
 ## Full-Text Search
 

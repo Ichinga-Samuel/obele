@@ -12,8 +12,8 @@ so transactions and scoped bindings behave identically in both worlds:
 from __future__ import annotations
 
 import functools
-from collections.abc import Iterable, Sequence
-from typing import Any, Callable, ClassVar
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any, ClassVar
 
 from .database import Database, athread, awrite
 from .exceptions import FieldValidationError, MigrationError, RecordNotFoundError
@@ -149,7 +149,7 @@ class ReverseRelationManager:
 	@property
 	def _prefetched(self) -> list[Model] | None:
 		"""The prefetched rows cached on the owning instance, or `None`."""
-		return self.instance.__dict__.get(f"_prefetch_{self.accessor_name}")
+		return vars(self.instance).get(f"_prefetch_{self.accessor_name}")
 
 	def _queryset(self) -> QuerySet:
 		"""Build a QuerySet of related rows filtered by the owner's primary key.
@@ -238,7 +238,7 @@ def _register_reverse_relations() -> None:
 				continue
 			try:
 				related_model = field.related_model
-			except Exception:
+			except FieldValidationError:
 				continue  # string reference not registered yet
 
 			accessor_name = field.related_name or f"{source_model.__name__.lower()}_set"
@@ -272,9 +272,7 @@ class MetaModel(type):
 				for attr_name in dir(base):
 					if isinstance(attr_val := getattr(base, attr_name, None), Field):
 						fields[attr_name] = attr_val
-		for attr_name, attr_val in namespace.items():
-			if isinstance(attr_val, Field):
-				fields[attr_name] = attr_val
+		fields.update({attr_name: attr_val for attr_name, attr_val in namespace.items() if isinstance(attr_val, Field)})
 
 		namespace["_fields"] = fields
 		namespace.setdefault("_reverse_relations", {})
@@ -282,15 +280,21 @@ class MetaModel(type):
 			namespace["table_name"] = cls_name.lower()
 		validate_identifier(namespace["table_name"], kind="table name")
 
-		cls = super().__new__(mcs, cls_name, bases, namespace)
+		cls: Any = super().__new__(mcs, cls_name, bases, namespace)
 		is_concrete = any(hasattr(b, "_fields") for b in bases)
 
-		pk_field = next((f for f in fields.values() if f.primary_key), None)
+		primary_keys = [f for f in fields.values() if f.primary_key]
+		if len(primary_keys) > 1:
+			raise TypeError(f"{cls_name} declares multiple primary keys; composite primary keys are not supported")
+		pk_field = primary_keys[0] if primary_keys else None
 		if pk_field is None and is_concrete:
 			pk_field = IntegerField(primary_key=True)
 			pk_field.__set_name__(cls, "id")
 			fields["id"] = pk_field
-			setattr(cls, "id", pk_field)
+			cls.id = pk_field
+		columns = [field.column_name for field in fields.values()]
+		if len(columns) != len(set(columns)):
+			raise TypeError(f"{cls_name} maps multiple fields to the same database column")
 		cls._pk_field = pk_field
 		cls._pk_name = pk_field.attr_name if pk_field else "id"
 		# _pk_field is a live descriptor; instance code must use these
@@ -303,6 +307,10 @@ class MetaModel(type):
 			cls._unique_together = getattr(cls, "unique_together", [])
 			cls._index_together = getattr(cls, "index_together", [])
 			cls._check_constraints = getattr(cls, "check_constraints", [])
+			for option_name, groups in (("unique_together", cls._unique_together), ("index_together", cls._index_together)):
+				unknown = sorted({name for group in groups for name in group if name not in fields})
+				if unknown:
+					raise TypeError(f"{cls_name}.{option_name} references unknown field(s): {unknown!r}")
 
 		if cls_name != "Model":
 			_model_registry[_model_key(cls)] = cls
@@ -317,24 +325,28 @@ class MetaModel(type):
 		raise AttributeError(f"type object {cls.__name__!r} has no attribute {name!r}")
 
 	@staticmethod
-	def _build_plans(cls: type) -> None:
+	def _build_plans(model_cls: type) -> None:
 		"""Precompute hydration and INSERT plans for this model."""
-		fields: dict[str, Field] = cls._fields
-		cls._hydration = tuple(
+		fields: dict[str, Field] = model_cls._fields
+		model_cls._hydration = tuple(
 			(name, f.column_name, f.to_python, f.cache_attr_name if isinstance(f, ForeignKeyField) else None) for name, f in fields.items()
 		)
-		cls._non_pk_field_names = tuple(n for n, f in fields.items() if not f.primary_key)
-		cls._all_field_names = tuple(fields)
-		cls._returning_cols = ", ".join(f.column_name for f in fields.values())
+		model_cls._non_pk_field_names = tuple(n for n, f in fields.items() if not f.primary_key)
+		model_cls._all_field_names = tuple(fields)
+		model_cls._returning_cols = ", ".join(f.column_name for f in fields.values())
 
 		def insert_sql(names: Sequence[str]) -> str:
 			"""Build an `INSERT` statement for the given field `names`."""
 			cols = ", ".join(fields[n].column_name for n in names)
 			marks = ", ".join("?" for _ in names)
-			return f"INSERT INTO {cls.table_name} ({cols}) VALUES ({marks})"
+			return f"INSERT INTO {model_cls.table_name} ({cols}) VALUES ({marks})"
 
-		cls._insert_sql = insert_sql(cls._non_pk_field_names) if cls._non_pk_field_names else f"INSERT INTO {cls.table_name} DEFAULT VALUES"
-		cls._insert_sql_with_pk = insert_sql(cls._all_field_names)
+		model_cls._insert_sql = (
+			insert_sql(model_cls._non_pk_field_names)
+			if model_cls._non_pk_field_names
+			else f"INSERT INTO {model_cls.table_name} DEFAULT VALUES"
+		)
+		model_cls._insert_sql_with_pk = insert_sql(model_cls._all_field_names)
 
 
 class Model(metaclass=MetaModel):
@@ -382,13 +394,16 @@ class Model(metaclass=MetaModel):
 		Field descriptors validate and coerce assigned values.  The reserved
 		keys `_persisted` and `_annotations` seed persistence state.
 		"""
+		unknown = set(kwargs).difference(self._fields, {"_persisted", "_annotations"})
+		if unknown:
+			raise TypeError(f"Unexpected field(s) for {type(self).__name__}: {sorted(unknown)!r}")
 		for name, field in self._fields.items():
 			if name in kwargs:
 				setattr(self, name, kwargs[name])  # descriptor validates/coerces
 			elif field.default is not _MISSING:
 				setattr(self, name, field.default() if callable(field.default) else field.default)
 			elif field.primary_key:
-				self.__dict__[name] = None
+				vars(self)[name] = None
 		self._persisted = kwargs.get("_persisted", False)
 		self._annotations: dict[str, Any] = kwargs.get("_annotations", {})
 		self._snapshot: dict[str, Any] = {}
@@ -398,7 +413,7 @@ class Model(metaclass=MetaModel):
 	@property
 	def pk(self) -> Any:
 		"""The primary-key value, whatever the PK field is named."""
-		return self.__dict__.get(self._pk_name)
+		return vars(self).get(self._pk_name)
 
 	@pk.setter
 	def pk(self, value: Any) -> None:
@@ -407,15 +422,15 @@ class Model(metaclass=MetaModel):
 
 	def _take_snapshot(self) -> None:
 		"""Record current non-PK field values as the baseline for dirty tracking."""
-		self._snapshot = {name: self.__dict__.get(name) for name in self._non_pk_field_names}
+		self._snapshot = {name: vars(self).get(name) for name in self._non_pk_field_names}
 
 	@property
 	def dirty_fields(self) -> dict[str, Any]:
 		"""Fields changed since the instance was loaded or last saved."""
 		if not self._persisted:
-			return {n: self.__dict__.get(n) for n in self._non_pk_field_names}
+			return {n: vars(self).get(n) for n in self._non_pk_field_names}
 		snapshot = self._snapshot
-		return {name: value for name in self._non_pk_field_names if (value := self.__dict__.get(name)) != snapshot.get(name)}
+		return {name: value for name in self._non_pk_field_names if (value := vars(self).get(name)) != snapshot.get(name)}
 
 	@property
 	def is_dirty(self) -> bool:
@@ -528,6 +543,15 @@ class Model(metaclass=MetaModel):
 			raise MigrationError(f"Table '{cls.table_name}' does not exist")
 
 		rename_fields = rename_fields or {}
+		valid_targets = set(cls._fields) | {field.column_name for field in cls._fields.values()}
+		unknown_targets = sorted(set(rename_fields).difference(valid_targets))
+		if unknown_targets:
+			raise MigrationError(f"Unknown migration field(s) for {cls.__name__}: {unknown_targets!r}")
+		for old_column in rename_fields.values():
+			try:
+				validate_identifier(old_column, kind="old column name")
+			except ValueError as exc:
+				raise MigrationError(str(exc)) from exc
 		existing_columns = {row["name"] for row in Database.fetchall(f"PRAGMA table_info({cls.table_name})")}
 		temp_table = f"{cls.table_name}__old"
 
@@ -568,7 +592,10 @@ class Model(metaclass=MetaModel):
 	def _validate_all(self) -> None:
 		"""Validate every field's current value, raising on the first failure."""
 		for name, field in self._fields.items():
-			field.validate(self.__dict__.get(name))
+			value = vars(self).get(name)
+			if field.primary_key and value is None and not self._pk_is_auto:
+				raise FieldValidationError(f"Primary key field '{field.column_name}' requires a value")
+			field.validate(value)
 
 	def save(self) -> None:
 		"""Insert or update this instance.
@@ -596,7 +623,7 @@ class Model(metaclass=MetaModel):
 
 	def _insert(self) -> None:
 		"""Run the `INSERT` for a new row and capture the generated primary key."""
-		d = self.__dict__
+		d = vars(self)
 		fields = self._fields
 		auto_pk = self._pk_is_auto and d.get(self._pk_name) is None
 		names = self._non_pk_field_names if auto_pk else self._all_field_names
@@ -627,7 +654,7 @@ class Model(metaclass=MetaModel):
 			raise RecordNotFoundError("Cannot delete an unsaved instance")
 		pre_delete.send(type(self), instance=self)
 		Database.execute(f"DELETE FROM {self.table_name} WHERE {self._pk_col} = ?", [self.pk])
-		self.__dict__[self._pk_name] = None
+		vars(self)[self._pk_name] = None
 		self._persisted = False
 		post_delete.send(type(self), instance=self)
 
@@ -643,7 +670,7 @@ class Model(metaclass=MetaModel):
 		if row is None:
 			raise RecordNotFoundError(f"{type(self).__name__} with pk={self.pk} not found")
 		row_dict = dict(row)
-		d = self.__dict__
+		d = vars(self)
 		for attr, col, to_python, fk_cache in self._hydration:
 			if col in row_dict:
 				raw = row_dict[col]
@@ -659,9 +686,9 @@ class Model(metaclass=MetaModel):
 	def to_dict(self, *, mode: str = "python", include_annotations: bool = True) -> dict[str, Any]:
 		"""Serialize all fields to a dict (`mode="python"` or `"db"`)."""
 		if mode == "python":
-			data = {name: self.__dict__.get(name) for name in self._fields}
+			data = {name: vars(self).get(name) for name in self._fields}
 		elif mode == "db":
-			data = {name: field.to_db(self.__dict__.get(name)) for name, field in self._fields.items()}
+			data = {name: field.to_db(vars(self).get(name)) for name, field in self._fields.items()}
 		else:
 			raise ValueError("mode must be 'python' or 'db'")
 		if include_annotations:
@@ -676,7 +703,7 @@ class Model(metaclass=MetaModel):
 	def _from_row(cls, row_dict: dict[str, Any], *, annotations: dict[str, Any] | None = None) -> Model:
 		"""Construct a persisted instance from a database row dict."""
 		instance = cls.__new__(cls)
-		d = instance.__dict__
+		d = vars(instance)
 		for attr, col, to_python, _ in cls._hydration:
 			raw = row_dict.get(col)
 			d[attr] = to_python(raw) if raw is not None else None
@@ -786,7 +813,7 @@ class Model(metaclass=MetaModel):
 		if unknown:
 			raise ValueError(f"Unknown field(s) {unknown!r}")
 
-		d = instance.__dict__
+		d = vars(instance)
 		insert_names = [n for n, f in cls._fields.items() if not (f.primary_key and d.get(n) is None and isinstance(f, IntegerField))]
 		columns = [cls._fields[n].column_name for n in insert_names]
 		values = [cls._fields[n].to_db(d.get(n)) for n in insert_names]
@@ -824,7 +851,7 @@ class Model(metaclass=MetaModel):
 			if row is not None:
 				return cls._from_row(dict(row))
 			# ON CONFLICT DO NOTHING returns no row; fetch the surviving one.
-			return cls.get(**{name: instance.__dict__.get(name) for name in conflict_names})
+			return cls.get(**{name: vars(instance).get(name) for name in conflict_names})
 
 	@classmethod
 	async def aupsert(cls, **kwargs: Any) -> Model:
@@ -888,7 +915,7 @@ class Model(metaclass=MetaModel):
 					)
 					flat = [v for _, row in chunk for v in row]
 					returned = Database.execute(sql, flat).fetchall()
-					for (idx, _), row in zip(chunk, returned):
+					for (idx, _), row in zip(chunk, returned, strict=True):
 						indexed.append((idx, cls._from_row(dict(row))))
 		indexed.sort(key=lambda pair: pair[0])
 		return [instance for _, instance in indexed]
@@ -903,19 +930,37 @@ class Model(metaclass=MetaModel):
 		"""UPDATE many instances in one transaction.  Returns affected row count."""
 		if not instances:
 			return 0
-		update_fields = fields or list(cls._non_pk_field_names)
+		update_fields = list(dict.fromkeys(cls._non_pk_field_names if fields is None else fields))
+		if not update_fields:
+			return 0
+		unknown = [name for name in update_fields if name not in cls._fields]
+		if unknown:
+			raise ValueError(f"Unknown field(s) in bulk_update(): {unknown!r}")
+		if any(cls._fields[name].primary_key for name in update_fields):
+			raise ValueError("bulk_update() cannot update primary-key fields")
+		for instance in instances:
+			if not isinstance(instance, cls):
+				raise TypeError(f"bulk_update() expected {cls.__name__} instances, got {type(instance).__name__}")
+			if instance.pk is not None:
+				for name in update_fields:
+					cls._fields[name].validate(vars(instance).get(name))
 		set_parts = ", ".join(f"{cls._fields[n].column_name} = ?" for n in update_fields)
-		sql = f"UPDATE {cls.table_name} SET {set_parts} WHERE {cls._pk_field.column_name} = ?"
+		sql = f"UPDATE {cls.table_name} SET {set_parts} WHERE {cls._pk_col} = ?"
 		total = 0
+		updated: list[Model] = []
 		with Database.transaction() as conn:
 			for instance in instances:
 				if instance.pk is None:
 					continue
-				values = [cls._fields[n].to_db(instance.__dict__.get(n)) for n in update_fields]
+				values = [cls._fields[n].to_db(vars(instance).get(n)) for n in update_fields]
 				values.append(instance.pk)
-				total += conn.execute(sql, values).rowcount
-		for instance in instances:
-			instance._take_snapshot()
+				rowcount = conn.execute(sql, values).rowcount
+				total += rowcount
+				if rowcount:
+					updated.append(instance)
+		for instance in updated:
+			for name in update_fields:
+				instance._snapshot[name] = vars(instance).get(name)
 		return total
 
 	@classmethod

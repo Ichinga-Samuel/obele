@@ -20,12 +20,27 @@ from __future__ import annotations
 import threading
 import weakref
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
 	from .model import Model
 
 _Receiver = Callable[..., Any]
+
+
+def _resolve_receiver(receiver: Any) -> _Receiver | None:
+	"""Resolve a stored strong or weak receiver reference."""
+	return receiver() if isinstance(receiver, weakref.ReferenceType) else receiver
+
+
+def _same_receiver(left: _Receiver, right: _Receiver) -> bool:
+	"""Compare callables, including separately-created bound-method objects."""
+	if left is right:
+		return True
+	left_self = getattr(left, "__self__", None)
+	left_func = getattr(left, "__func__", None)
+	return left_self is not None and left_self is getattr(right, "__self__", None) and left_func is getattr(right, "__func__", None)
 
 
 class Signal:
@@ -72,9 +87,11 @@ class Signal:
 		key = id(sender) if sender is not None else None
 		with self._lock:
 			receivers = self._receivers.get(key, [])
-			for i, fn in enumerate(receivers):
-				resolved = fn() if isinstance(fn, weakref.ref) else fn
-				if resolved is receiver:
+			for i in range(len(receivers) - 1, -1, -1):
+				resolved = _resolve_receiver(receivers[i])
+				if resolved is None:
+					receivers.pop(i)
+				elif _same_receiver(resolved, receiver):
 					receivers.pop(i)
 					return True
 		return False
@@ -93,7 +110,7 @@ class Signal:
 			to_call.extend(self._receivers.get(sender_key, []))
 
 		for fn in to_call:
-			resolved = fn() if isinstance(fn, weakref.ref) else fn
+			resolved = _resolve_receiver(fn)
 			if resolved is None:
 				continue  # Weak ref was collected
 			result = resolved(sender, **kwargs)
@@ -103,15 +120,18 @@ class Signal:
 	def has_receivers(self, sender: type[Model] | None = None) -> bool:
 		"""Return `True` if any receivers are connected."""
 		with self._lock:
-			if self._receivers.get(None):
-				return True
-			if sender is not None and self._receivers.get(id(sender)):
-				return True
-		return False
+			keys = list(self._receivers) if sender is None else [None, id(sender)]
+			for key in keys:
+				receivers = self._receivers.get(key, [])
+				receivers[:] = [stored for stored in receivers if _resolve_receiver(stored) is not None]
+				if receivers:
+					return True
+			return False
 
 	def __repr__(self) -> str:
 		"""Return a debug representation with the total receiver count."""
-		total = sum(len(v) for v in self._receivers.values())
+		with self._lock:
+			total = sum(1 for receivers in self._receivers.values() for stored in receivers if _resolve_receiver(stored) is not None)
 		return f"<Signal {self.name!r} receivers={total}>"
 
 

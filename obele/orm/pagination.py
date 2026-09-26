@@ -76,7 +76,8 @@ def paginate_queryset(queryset: Any, *, page: int = 1, per_page: int = 20) -> Pa
 
 	total = queryset.count()
 	pages = max(1, math.ceil(total / per_page))
-	items = queryset.offset((page - 1) * per_page).limit(per_page).all()
+	start = (page - 1) * per_page
+	items = queryset[start : start + per_page].all()
 	return Page(items=items, page=page, per_page=per_page, total=total, pages=pages, has_next=page < pages, has_prev=page > 1)
 
 
@@ -89,25 +90,63 @@ def cursor_paginate_queryset(
 	"""
 	if per_page < 1:
 		raise ValueError("per_page must be >= 1")
+	if after is not None and before is not None:
+		raise ValueError("after and before are mutually exclusive")
 
 	field = cursor_field or queryset.model_cls._pk_name
-	if after is not None:
-		queryset = queryset.filter(**{f"{field}__gt": after})
-	elif before is not None:
-		queryset = queryset.filter(**{f"{field}__lt": before})
+	if field not in queryset.model_cls._fields:
+		raise ValueError(f"Unknown cursor field {field!r} on {queryset.model_cls.__name__}")
 
-	items = queryset.limit(per_page + 1).all()
-	has_next = len(items) > per_page
-	if has_next:
+	column_sql, _ = queryset._resolve_field_reference([field])
+	if not queryset._order_fields:
+		queryset = queryset.order_by(field)
+	leading_order = queryset._order_fields[0]
+	if leading_order not in (f"{column_sql} ASC", f"{column_sql} DESC"):
+		raise ValueError("cursor_field must be the leading order_by() field")
+	descending = leading_order.endswith(" DESC")
+
+	def cursor_value(item: Any) -> Any:
+		"""Extract the cursor from model and projected-value results."""
+		if isinstance(item, dict):
+			return item.get(field)
+		value_fields = queryset._values_fields
+		if value_fields is not None:
+			if field not in value_fields:
+				raise ValueError("cursor_field must be included in values()/values_list()")
+			if queryset._values_flat:
+				return item
+			return item[value_fields.index(field)]
+		return getattr(item, field)
+
+	if before is not None:
+		lookup = "gt" if descending else "lt"
+		page_query = queryset.filter(**{f"{field}__{lookup}": before})._reversed()
+		items = page_query[: per_page + 1].all()
+		has_prev = len(items) > per_page
+		items = list(reversed(items[:per_page]))
+		next_lookup = "lte" if descending else "gte"
+		has_next = queryset.filter(**{f"{field}__{next_lookup}": before}).exists()
+	else:
+		page_query = queryset
+		if after is not None:
+			lookup = "lt" if descending else "gt"
+			page_query = page_query.filter(**{f"{field}__{lookup}": after})
+		items = page_query[: per_page + 1].all()
+		has_next = len(items) > per_page
 		items = items[:per_page]
+		if after is None:
+			has_prev = False
+		else:
+			prev_lookup = "gte" if descending else "lte"
+			has_prev = queryset.filter(**{f"{field}__{prev_lookup}": after}).exists()
 
 	return CursorPage(
 		items=items,
 		per_page=per_page,
 		has_next=has_next,
-		has_prev=after is not None or before is not None,
-		start_cursor=getattr(items[0], field, None) if items else None,
-		end_cursor=getattr(items[-1], field, None) if items else None,
+		has_prev=has_prev,
+		start_cursor=cursor_value(items[0]) if items else None,
+		end_cursor=cursor_value(items[-1]) if items else None,
 	)
 
 

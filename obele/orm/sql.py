@@ -14,3 +14,8 @@ def validate_identifier(name: str, *, kind: str = "identifier") -> str:
 			f"{kind} must be a valid SQLite identifier (letters, digits, underscores, starting with a letter or underscore), got {name!r}"
 		)
 	return name
+
+
+def quote_sql_string(value: str) -> str:
+	"""Render `value` as a safely escaped SQLite string literal."""
+	return "'" + value.replace("'", "''") + "'"

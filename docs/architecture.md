@@ -353,9 +353,10 @@ offset. Parameters are appended in the same order as their placeholders.
 
 Aggregate annotations automatically group by the model primary key unless an
 explicit group is supplied. `values()` and `values_list()` change the row
-converter; `only()` and `defer()` change selected model columns. Set operations
-store the complete left/right SQL in `_raw_sql`; only ordering, limit, and
-offset remain composable afterward.
+converter, while still applying each declared field's `to_python()` conversion;
+`only()` and `defer()` change selected model columns. Set operations store the
+complete left/right SQL in `_raw_sql`; only ordering, limit, and offset remain
+composable afterward.
 
 Model rows pass through `Model._from_row()`. It bypasses normal construction,
 uses the precomputed hydration plan, marks the object persisted, records a
@@ -372,11 +373,13 @@ Offset pagination performs a count query and then applies `OFFSET`/`LIMIT`.
 It returns an immutable `Page` containing results, totals, page count, and
 navigation flags.
 
-Cursor pagination filters a cursor field (the primary key by default) with
-`gt` or `lt`, requests one extra row to detect a next page, and returns a
-`CursorPage` with boundary cursor values. It avoids the increasing scan cost
-of large offsets, though callers should use stable, unique ordering for
-reliable traversal.
+Cursor pagination requires the cursor field (the primary key by default) to be
+the leading ordering column. Forward pages filter in the display direction;
+backward pages invert the query long enough to fetch the immediately preceding
+window, then restore display order. One extra row determines whether another
+page exists. This works for ascending and descending querysets and avoids the
+increasing scan cost of large offsets. Callers should use stable, unique
+ordering for reliable traversal.
 
 ## Signals and Mixins
 
@@ -477,11 +480,13 @@ still catching `ORMError` for all library-level errors.
 Generated identifiers cannot use SQL parameters, so table, column, pragma,
 annotation, and FTS names pass through `validate_identifier()`. Data values
 use bound parameters. Raw SQL surfaces (`RawSQL`, field `check`, `db_default`,
-tokenizer specifications, and direct database calls) intentionally trust the
-developer and should not receive untrusted input.
+and direct database calls) intentionally trust the developer and should not
+receive untrusted input.
 
 Pickle-backed fields, KV values, and flexible KV keys must likewise only read
-data from trusted databases because unpickling can execute code.
+data from trusted databases because unpickling can execute code. A typed-key
+KV store configured with `serializer="json"` rejects non-JSON value rows,
+including rows written earlier by a pickle-capable store.
 
 ## End-to-End Example
 

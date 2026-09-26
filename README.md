@@ -158,8 +158,10 @@ queries are safe against injection. Two features deserve care:
 
 - `PickleField` and the `KVStore` default `"auto"` serializer fall back to
   `pickle`, and reading those values deserializes them - which executes
-  code. Point them only at databases you control. Use `JSONField` or
-  `KVStore(..., serializer="json")` when the data may come from elsewhere.
+  code. Point them only at databases you control. Use `JSONField` or a
+  typed-key `KVStore(..., serializer="json")` when the data may come from
+  elsewhere. JSON-only stores reject existing non-JSON value rows instead of
+  deserializing them.
 - `RawSQL` and `Database.execute()` pass your SQL through verbatim. Bind
   user input as parameters rather than formatting it into the string.
 
@@ -167,6 +169,7 @@ queries are safe against injection. Two features deserve care:
 
 - [User Guide](docs/user_guide.md)
 - [Architecture and Execution Model](docs/architecture.md)
+- [Independent Review and Verification Guide](docs/reviewer_guide.md)
 - [Migration CLI](docs/cli.md)
 - [API Reference](docs/api/orm.md)
 - [Queries](docs/api/queries.md)
@@ -186,11 +189,17 @@ default via `pyproject.toml`.
 
 ```bash
 pytest -q
+ruff check .
+ruff format --check .
+pyright obele
 ```
 
 Current suite coverage includes ORM CRUD, queries, async behavior, direct
 database access, FTS search, pagination, signals, field types, and KVStore
-features.
+features. The [reviewer verification guide](docs/reviewer_guide.md) maps every
+runtime module and symbol to its required evidence and records the remaining
+line/branch-coverage gaps; passing tests alone is not represented as a proof
+of all possible behavior.
 
 ## License
 

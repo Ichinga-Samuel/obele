@@ -25,7 +25,7 @@ automatically pick up these overrides - no async twins needed here.
 from __future__ import annotations
 
 import datetime
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 from .database import awrite
 from .exceptions import RecordNotFoundError
@@ -34,7 +34,7 @@ from .fields import BooleanField, DateTimeField
 
 def _utcnow() -> datetime.datetime:
 	"""Return the current time as a timezone-aware UTC datetime."""
-	return datetime.datetime.now(tz=datetime.timezone.utc)
+	return datetime.datetime.now(tz=datetime.UTC)
 
 
 class TimestampMixin:
@@ -47,9 +47,9 @@ class TimestampMixin:
 		"""Stamp `updated_at` (and `created_at` on insert), then save."""
 		now = _utcnow()
 		if not getattr(self, "_persisted", False):
-			self.__dict__["created_at"] = now
-		self.__dict__["updated_at"] = now
-		super().save()
+			vars(self)["created_at"] = now
+		vars(self)["updated_at"] = now
+		super().save()  # type: ignore[attr-defined]
 
 
 class SoftDeleteMixin:
@@ -64,17 +64,17 @@ class SoftDeleteMixin:
 
 	def delete(self) -> None:
 		"""Soft-delete this instance (mark as deleted, keep the row)."""
-		if self.pk is None:
+		if getattr(self, "pk", None) is None:
 			raise RecordNotFoundError("Cannot delete an unsaved instance")
-		self.__dict__["is_deleted"] = True
-		self.__dict__["deleted_at"] = _utcnow()
-		self.save()
+		vars(self)["is_deleted"] = True
+		vars(self)["deleted_at"] = _utcnow()
+		self.save()  # type: ignore[attr-defined]
 
 	def restore(self) -> None:
 		"""Un-delete a soft-deleted instance."""
-		self.__dict__["is_deleted"] = False
-		self.__dict__["deleted_at"] = None
-		self.save()
+		vars(self)["is_deleted"] = False
+		vars(self)["deleted_at"] = None
+		self.save()  # type: ignore[attr-defined]
 
 	async def arestore(self) -> None:
 		"""Async version of `restore`."""
@@ -84,7 +84,7 @@ class SoftDeleteMixin:
 		"""Permanently remove this instance from the database."""
 		from .model import Model
 
-		Model.delete(self)
+		Model.delete(cast(Any, self))
 
 	async def ahard_delete(self) -> None:
 		"""Async version of `hard_delete`."""
@@ -95,21 +95,21 @@ class SoftDeleteMixin:
 		"""Exclude soft-deleted rows by default."""
 		from .query import QuerySet
 
-		return QuerySet(cls).filter(is_deleted=False)
+		return QuerySet(cast(Any, cls)).filter(is_deleted=False)
 
 	@classmethod
 	def with_deleted(cls) -> Any:
 		"""Return a QuerySet that includes soft-deleted rows."""
 		from .query import QuerySet
 
-		return QuerySet(cls)
+		return QuerySet(cast(Any, cls))
 
 	@classmethod
 	def only_deleted(cls) -> Any:
 		"""Return a QuerySet of only soft-deleted rows."""
 		from .query import QuerySet
 
-		return QuerySet(cls).filter(is_deleted=True)
+		return QuerySet(cast(Any, cls)).filter(is_deleted=True)
 
 
 __all__ = ["TimestampMixin", "SoftDeleteMixin"]

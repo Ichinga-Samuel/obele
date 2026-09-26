@@ -16,9 +16,18 @@ pip install -e ".[dev]"
 
 ```bash
 pytest tests/ -v
+ruff check .
+ruff format --check .
+pyright obele
 ```
 
-All tests use an in-memory SQLite database and should complete in under 1 second.
+All tests use an in-memory SQLite database and normally complete in well under
+30 seconds on a development machine.
+
+For release-level assurance, follow the
+[Independent Review and Verification Guide](docs/reviewer_guide.md). It adds
+branch coverage, documentation, package-artifact, manual scenario, and
+fault-injection checks to the normal contributor loop.
 
 ## Code Style
 

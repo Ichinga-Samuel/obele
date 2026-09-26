@@ -1,5 +1,60 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Cursor pagination now returns the immediately preceding window for
+  `before=`, preserves ascending or descending display order, supports
+  projected values, and rejects ambiguous cursor/order combinations.
+- `values()` and `values_list()` now apply each field's `to_python()`
+  conversion instead of leaking raw JSON, date/time, enum, and boolean storage
+  values.
+- Chained queryset slices, indexing, `first()`, and `get()` no longer escape a
+  limit already present on the queryset. Bulk update/delete now reject
+  limit/offset and grouping modifiers they cannot honor.
+- `Model.bulk_update()` validates its fields and instances and updates only
+  the corresponding dirty-state snapshots; unrelated unsaved changes remain
+  dirty.
+- Weak bound-method signal receivers can be disconnected, dead receivers no
+  longer make `has_receivers()` report a false positive, and sender-specific
+  receivers count when no sender filter is supplied.
+- Generator inputs now work with `__in`/`__not_in`, and `__not_in` supports
+  subqueries.
+- Large KV `get_many()` and `delete_many()` calls are chunked below SQLite's
+  conservative parameter limit; multi-chunk deletes remain atomic.
+- PRAGMA setters and SQLite optimizer calls now use the synchronized write
+  path in both sync and async code.
+
+### Hardened
+
+- Model definitions reject multiple primary keys, duplicate column mappings,
+  and invalid `unique_together`/`index_together` fields. Instances reject
+  unknown constructor fields, and non-integer primary keys require a value.
+- Generated SQL validates arithmetic operators, function names, join types,
+  boolean-query connectors, migration rename columns, and configured PRAGMA
+  values before interpolation.
+- JSON-only KV stores refuse non-JSON rows and serializer overrides. Custom
+  serializers, TTL values, limits, and mapping-style `pop()` arguments now
+  receive explicit runtime validation; singleton initialization is serialized.
+- Boolean, integer, real, and date/time field coercion now reports invalid
+  values consistently as `FieldValidationError`.
+- FTS indexes require `TextField` inputs, safely quote tokenizer/content
+  options, validate pagination bounds, and create/drop their schema atomically.
+
+### Quality
+
+- Added regression coverage for the corrected edge cases, bringing the suite
+  to 669 passing tests.
+- Added an independent reviewer guide that inventories every runtime module
+  and symbol, defines line-by-line evidence requirements, records current
+  uncovered branches, and provides repeatable whole-library sign-off steps.
+- Python 3.14 is now a required CI target rather than an allowed failure.
+- Pyright is now part of the development dependencies and required CI checks;
+  the package passes with no errors or warnings.
+- Coverage artifacts are ignored and contributor timing guidance reflects the
+  current suite.
+
 ## 1.0.2 (2026-07-26)
 
 Packaging and hardening release. No API changes.

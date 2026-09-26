@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import importlib
+from collections.abc import Sequence
 from types import ModuleType
-from typing import Any, Sequence
+from typing import Any
 
 from .._identity import CLI_PROGRAM, PACKAGE_NAME
 from .database import Database
@@ -84,11 +85,11 @@ def _import_modules(module_names: Sequence[str]) -> list[ModuleType]:
 
 def _models_from_module(module: ModuleType) -> list[type[Model]]:
 	"""Return `Model` subclasses declared directly in `module`, excluding `Model` itself and imported ones."""
-	models: list[type[Model]] = []
-	for value in vars(module).values():
-		if isinstance(value, type) and issubclass(value, Model) and value is not Model and value.__module__ == module.__name__:
-			models.append(value)
-	return models
+	return [
+		value
+		for value in vars(module).values()
+		if isinstance(value, type) and issubclass(value, Model) and value is not Model and value.__module__ == module.__name__
+	]
 
 
 def _resolve_model_spec(spec: str) -> type[Model]:
@@ -135,8 +136,7 @@ def _discover_models(module_names: Sequence[str], model_specs: Sequence[str]) ->
 	discovered: list[type[Model]] = []
 	for module in modules:
 		discovered.extend(_models_from_module(module))
-	for spec in model_specs:
-		discovered.append(_resolve_model_spec(spec))
+	discovered.extend(_resolve_model_spec(spec) for spec in model_specs)
 	models = _dedupe_models(discovered)
 	if not models:
 		raise ValueError("No models were discovered. Pass --module and/or --model.")

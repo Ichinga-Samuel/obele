@@ -80,12 +80,13 @@ class KV(KVStore):
 		namespace: str | None = None,
 	) -> None:
 		"""Initialize the backing store once; later calls are no-ops."""
-		if getattr(self, "_kv_initialized", False):
-			return
-		super().__init__(
-			table_name=table_name, key_type=key_type, enforce_key_type=enforce_key_type, serializer=serializer, namespace=namespace
-		)
-		self._kv_initialized = True
+		with type(self)._lock:
+			if getattr(self, "_kv_initialized", False):
+				return
+			super().__init__(
+				table_name=table_name, key_type=key_type, enforce_key_type=enforce_key_type, serializer=serializer, namespace=namespace
+			)
+			self._kv_initialized = True
 
 	@classmethod
 	def reset(cls) -> None:

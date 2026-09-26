@@ -27,13 +27,16 @@ import asyncio
 import functools
 import itertools
 import logging
+import math
 import re
 import sqlite3
 import threading
 import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import suppress
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Literal
 
 from .._identity import PACKAGE_NAME, SAVEPOINT_PREFIX, default_database_path
 from .exceptions import DatabaseError, IntegrityError
@@ -45,6 +48,20 @@ _mem_seq = itertools.count(1)
 _binding_seq = itertools.count(1)
 
 TransactionMode = str  # "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE"
+
+
+def _pragma_assignment(name: str, value: Any) -> str:
+	"""Validate and render one SQLite PRAGMA assignment."""
+	validate_identifier(name, kind="pragma name")
+	if isinstance(value, bool):
+		return f"{name}={int(value)}"
+	if isinstance(value, (int, float)):
+		if isinstance(value, float) and not math.isfinite(value):
+			raise ValueError(f"unsafe pragma value {value!r}")
+		return f"{name}={value}"
+	if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_\-.]+", value):
+		raise ValueError(f"unsafe pragma value {value!r}")
+	return f"{name}={value}"
 
 
 @functools.lru_cache(maxsize=256)
@@ -116,10 +133,8 @@ class _Binding:
 		"""Close every connection held by this binding and clear its pools."""
 		for conn in (*self.owned, *self.txn_pool, self.anchor):
 			if conn is not None:
-				try:
+				with suppress(sqlite3.Error):
 					conn.close()
-				except sqlite3.Error:
-					pass
 		self.owned.clear()
 		self.txn_pool.clear()
 		self.anchor = None
@@ -156,7 +171,10 @@ class DatabaseScope:
 	def __init__(self, db_path: str, pragmas: dict[str, Any] | None) -> None:
 		"""Build the scope's private `_Binding` from `db_path` and `pragmas`."""
 		path, is_memory = _normalize_path(db_path)
-		self.binding = _Binding(path, pragmas or {}, is_memory)
+		validated_pragmas = dict(pragmas or {})
+		for pragma, value in validated_pragmas.items():
+			_pragma_assignment(pragma, value)
+		self.binding = _Binding(path, validated_pragmas, is_memory)
 		self.token: Token[_Binding | None] | None = None
 
 	def __enter__(self) -> type[Database]:
@@ -242,7 +260,8 @@ class Transaction:
 
 		Rolls back when `exc_type` is set, otherwise commits.
 		"""
-		assert self._state is not None
+		if self._state is None:
+			raise RuntimeError("transaction has not been entered")
 		conn = self._state.conn
 		with _wrap_errors():
 			if self._savepoint is not None:
@@ -325,7 +344,7 @@ class _wrap_errors:
 		"""Enter the error-translating block."""
 		return None
 
-	def __exit__(self, exc_type: type | None, exc: BaseException | None, tb: Any) -> bool:
+	def __exit__(self, exc_type: type | None, exc: BaseException | None, tb: Any) -> Literal[False]:
 		"""Translate a raised `sqlite3` error into the matching ORM exception."""
 		if exc_type is None:
 			return False
@@ -387,9 +406,12 @@ class Database:
 		Closes every connection opened for the previous configuration.
 		"""
 		path, is_memory = _normalize_path(db_path if db_path is not None else default_database_path())
+		validated_pragmas = dict(pragmas or {})
+		for pragma, value in validated_pragmas.items():
+			_pragma_assignment(pragma, value)
 		with cls._lock:
 			cls.close_all()
-			cls._global_binding = _Binding(path, pragmas or {}, is_memory)
+			cls._global_binding = _Binding(path, validated_pragmas, is_memory)
 			cls._log_queries = log_queries
 			cls._slow_query_threshold = slow_query_threshold
 
@@ -454,8 +476,7 @@ class Database:
 		conn.execute("PRAGMA busy_timeout=5000")
 		conn.execute("PRAGMA cache_size=-8000")
 		for pragma, value in binding.pragmas.items():
-			validate_identifier(pragma, kind="pragma name")
-			conn.execute(f"PRAGMA {pragma}={value}")
+			conn.execute(f"PRAGMA {_pragma_assignment(pragma, value)}")
 		conn.create_function("REGEXP", 2, _regexp, deterministic=True)
 		with cls._lock:
 			if binding.is_memory and binding.anchor is None:
@@ -499,10 +520,8 @@ class Database:
 				return
 			if conn in binding.owned:
 				binding.owned.remove(conn)
-		try:
+		with suppress(sqlite3.Error):
 			conn.close()
-		except sqlite3.Error:
-			pass
 
 	@classmethod
 	def _get_async_lock(cls) -> asyncio.Lock:
@@ -525,10 +544,8 @@ class Database:
 		"""Close every connection owned by the current thread."""
 		conns: dict[int, tuple[int, sqlite3.Connection]] = getattr(cls._local, "conns", None) or {}
 		for key, (_, conn) in list(conns.items()):
-			try:
+			with suppress(sqlite3.Error):
 				conn.close()
-			except sqlite3.Error:
-				pass
 			conns.pop(key, None)
 			with cls._lock:
 				for binding in (cls._global_binding, cls._scoped.get()):
@@ -602,10 +619,8 @@ class Database:
 						cursor = conn.executemany(sql, params_seq)
 						conn.execute("COMMIT")
 					except sqlite3.Error:
-						try:
+						with suppress(sqlite3.Error):
 							conn.execute("ROLLBACK")
-						except sqlite3.Error:
-							pass
 						raise
 		cls._log_query(sql, params_seq, started)
 		return cursor
@@ -688,29 +703,29 @@ class Database:
 	@classmethod
 	def pragma(cls, name: str, value: Any = None) -> Any:
 		"""Read (`value=None`) or set a SQLite PRAGMA on the active connection."""
-		validate_identifier(name, kind="pragma name")
 		if value is None:
+			validate_identifier(name, kind="pragma name")
 			row = cls.execute_read(f"PRAGMA {name}").fetchone()
 			return row[0] if row is not None else None
-		if not isinstance(value, (int, float)) and not re.fullmatch(r"[A-Za-z0-9_\-.]+", str(value)):
-			raise ValueError(f"unsafe pragma value {value!r}")
-		cls.execute_read(f"PRAGMA {name}={value}")
+		cls.execute(f"PRAGMA {_pragma_assignment(name, value)}")
 		return value
 
 	@classmethod
 	async def apragma(cls, name: str, value: Any = None) -> Any:
 		"""Async version of `pragma`."""
-		return await athread(cls.pragma, name, value)
+		if value is None:
+			return await athread(cls.pragma, name)
+		return await awrite(cls.pragma, name, value)
 
 	@classmethod
 	def optimize(cls) -> None:
 		"""Run SQLite's best-effort query-planner optimizer."""
-		cls.execute_read("PRAGMA optimize")
+		cls.execute("PRAGMA optimize")
 
 	@classmethod
 	async def aoptimize(cls) -> None:
 		"""Async version of `optimize`."""
-		await athread(cls.optimize)
+		await awrite(cls.optimize)
 
 	@classmethod
 	def vacuum(cls) -> None:

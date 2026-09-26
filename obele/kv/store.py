@@ -25,10 +25,11 @@ import inspect
 import json
 import math
 import pickle
+import sqlite3
 import time
-from collections.abc import Hashable, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
 from ..orm.database import Database, athread, awrite
 from ..orm.sql import validate_identifier
@@ -46,6 +47,7 @@ _SORTABLE_KEY_FORMATS: dict[str, type[Any]] = {v: k for k, v in _SORTABLE_KEY_TY
 _SORTABLE_COLUMNS: dict[str, str] = {"int": "key_int", "float": "key_real", "str": "key_text", "bytes": "key_blob"}
 
 _NOT_EXPIRED = "(expires_at IS NULL OR expires_at > ?)"
+_SQLITE_BATCH_SIZE = 900
 
 
 def _ensure_hashable(key: Any) -> None:
@@ -170,6 +172,8 @@ class KVStore(MutableMapping[Any, Any]):
 			raise TypeError(f"enforce_key_type only supports int, float, str, or bytes keys, got {key_type.__name__}")
 
 		if isinstance(serializer, tuple):
+			if len(serializer) != 2 or not all(callable(fn) for fn in serializer):
+				raise TypeError("custom serializer must be a (dumps, loads) pair of callables")
 			self._custom_dumps, self._custom_loads = serializer
 			self._serializer_mode: str = "custom"
 		else:
@@ -317,9 +321,18 @@ class KVStore(MutableMapping[Any, Any]):
 
 	def _encode_value(self, value: Any, serializer: SerializerMode | None = None) -> _EncodedValue:
 		"""Serialize `value` with the chosen serializer, falling back from JSON to pickle in `auto` mode."""
-		mode = serializer or self._serializer_mode
+		mode = self._serializer_mode if serializer is None else serializer
+		if mode not in ("auto", "json", "pickle", "custom"):
+			raise ValueError(f"unsupported serializer {mode!r}")
+		if self._serializer_mode == "json" and mode != "json":
+			raise ValueError("JSON-only store does not allow serializer overrides")
 		if mode == "custom":
-			return _EncodedValue("custom", self._custom_dumps(value))
+			if self._custom_dumps is None:
+				raise ValueError("custom serialization requires a configured (dumps, loads) pair")
+			payload = self._custom_dumps(value)
+			if not isinstance(payload, (bytes, bytearray, memoryview)):
+				raise TypeError("custom serializer dumps() must return bytes-like data")
+			return _EncodedValue("custom", bytes(payload))
 		if mode in ("auto", "json"):
 			try:
 				return _EncodedValue("json", _json_safe_encode(value))
@@ -330,16 +343,19 @@ class KVStore(MutableMapping[Any, Any]):
 
 	def _decode_value(self, value_format: str, payload: bytes) -> Any:
 		"""Deserialize `payload` according to `value_format` (`json`, `pickle`, or `custom`)."""
+		if self._serializer_mode == "json" and value_format != "json":
+			raise ValueError(f"JSON-only store refuses {value_format!r} data")
 		if value_format == "json":
 			return json.loads(payload.decode("utf-8"))
 		if value_format == "pickle":
 			return pickle.loads(payload)
 		if value_format == "custom":
+			if self._custom_loads is None:
+				raise ValueError("custom data requires a configured (dumps, loads) pair")
 			return self._custom_loads(payload)
 		raise ValueError(f"unsupported value format {value_format!r}")
 
-	@staticmethod
-	def _decode_key(row: Mapping[str, Any]) -> Any:
+	def _decode_key(self, row: sqlite3.Row | Mapping[str, Any]) -> Any:
 		"""Reconstruct the original key from a database `row` using its stored key format."""
 		fmt = row["key_format"]
 		if fmt == "int":
@@ -351,10 +367,12 @@ class KVStore(MutableMapping[Any, Any]):
 		if fmt == "bytes":
 			return bytes(row["key_blob"])
 		if fmt == "pickle":
+			if self._enforce:
+				raise ValueError("typed-key store refuses pickled key data")
 			return pickle.loads(row["key_payload"])
 		raise ValueError(f"unsupported key format {fmt!r}")
 
-	def _decode_pair(self, row: Mapping[str, Any]) -> tuple[Any, Any]:
+	def _decode_pair(self, row: sqlite3.Row | Mapping[str, Any]) -> tuple[Any, Any]:
 		"""Decode a database `row` into a `(key, value)` tuple."""
 		return self._decode_key(row), self._decode_value(row["value_format"], row["value_payload"])
 
@@ -372,12 +390,26 @@ class KVStore(MutableMapping[Any, Any]):
 		"""Return the current time in seconds since the epoch."""
 		return time.time()
 
+	def _expires_at(self, ttl: float | int | None) -> float | None:
+		"""Convert a TTL duration into an absolute, finite timestamp."""
+		if ttl is None:
+			return None
+		if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl):
+			raise ValueError("ttl must be a finite number of seconds")
+		return self._now() + ttl
+
+	@staticmethod
+	def _validate_limit(limit: int | None) -> None:
+		"""Validate an optional row limit before it is interpolated into SQL."""
+		if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+			raise ValueError("limit must be a non-negative integer")
+
 	def _delete_by_lookup(self, lookup_key: bytes) -> int:
 		"""Delete the row identified by `lookup_key` in this namespace, returning the count removed."""
 		cursor = Database.execute(f"DELETE FROM {self._table} WHERE lookup_key = ? AND namespace = ?", [lookup_key, self._namespace])
 		return cursor.rowcount
 
-	def _live_row(self, key: Any) -> Mapping[str, Any] | None:
+	def _live_row(self, key: Any) -> sqlite3.Row | None:
 		"""Fetch the row for `key`, lazily deleting it when expired."""
 		encoded = self._encode_key(key)
 		row = Database.fetchone(
@@ -391,8 +423,9 @@ class KVStore(MutableMapping[Any, Any]):
 			return None
 		return row
 
-	def _select_rows(self, *, limit: int | None = None, reverse: bool = False) -> list[Mapping[str, Any]]:
+	def _select_rows(self, *, limit: int | None = None, reverse: bool = False) -> list[sqlite3.Row]:
 		"""Fetch unexpired rows ordered by key, optionally limited and/or reversed."""
+		self._validate_limit(limit)
 		if self._enforce and self._resolved_key_format is not None:
 			column = _SORTABLE_COLUMNS[self._resolved_key_format]
 			where = f"WHERE namespace = ? AND key_format = ? AND {_NOT_EXPIRED}"
@@ -468,7 +501,7 @@ class KVStore(MutableMapping[Any, Any]):
 		"""Insert or replace one pair; `ttl` is seconds until expiry."""
 		ek = self._encode_key(key)
 		ev = self._encode_value(value, serializer)
-		expires_at = (self._now() + ttl) if ttl is not None else None
+		expires_at = self._expires_at(ttl)
 		Database.execute(
 			_upsert_sql(self._table),
 			[
@@ -493,6 +526,8 @@ class KVStore(MutableMapping[Any, Any]):
 
 	def pop(self, key: Any, *args: Any) -> Any:
 		"""Remove and return the value for `key` (optional default)."""
+		if len(args) > 1:
+			raise TypeError(f"pop expected at most 2 arguments, got {len(args) + 1}")
 		with Database.transaction():
 			try:
 				value = self[key]
@@ -522,9 +557,9 @@ class KVStore(MutableMapping[Any, Any]):
 				self.set(key, default)
 				return default
 
-	def update(self, other: Mapping[Any, Any] | Iterable[tuple[Any, Any]] = (), /, **kwargs: Any) -> None:
+	def update(self, other: Any = (), /, **kwargs: Any) -> None:
 		"""Bulk upsert from a mapping, iterable of pairs, and/or kwargs."""
-		pairs = list(other.items() if isinstance(other, Mapping) else other)
+		pairs = [(key, other[key]) for key in other.keys()] if hasattr(other, "keys") else list(other)
 		pairs.extend(kwargs.items())
 		if pairs:
 			self.set_many(pairs)
@@ -533,15 +568,15 @@ class KVStore(MutableMapping[Any, Any]):
 		"""Remove **all** pairs in this store's namespace."""
 		Database.execute(f"DELETE FROM {self._table} WHERE namespace = ?", [self._namespace])
 
-	def keys(self) -> list[Any]:
+	def keys(self) -> Any:
 		"""All keys in sort order."""
 		return [self._decode_key(row) for row in self._select_rows()]
 
-	def values(self) -> list[Any]:
+	def values(self) -> Any:
 		"""All values, ordered by key."""
 		return [self._decode_value(row["value_format"], row["value_payload"]) for row in self._select_rows()]
 
-	def items(self) -> list[tuple[Any, Any]]:
+	def items(self) -> Any:
 		"""All `(key, value)` pairs, ordered by key."""
 		return [self._decode_pair(row) for row in self._select_rows()]
 
@@ -557,9 +592,10 @@ class KVStore(MutableMapping[Any, Any]):
 		"""Set a new TTL on an existing key.  Returns `True` if applied."""
 		encoded = self._encode_key(key)
 		now = self._now()
+		expires_at = self._expires_at(ttl)
 		cursor = Database.execute(
 			f"UPDATE {self._table} SET expires_at = ? WHERE lookup_key = ? AND namespace = ? AND {_NOT_EXPIRED}",
-			[now + ttl, encoded.lookup_key, self._namespace, now],
+			[expires_at, encoded.lookup_key, self._namespace, now],
 		)
 		return cursor.rowcount > 0
 
@@ -615,7 +651,7 @@ class KVStore(MutableMapping[Any, Any]):
 		pairs = list(items.items() if isinstance(items, Mapping) else items)
 		if not pairs:
 			return
-		expires_at = (self._now() + ttl) if ttl is not None else None
+		expires_at = self._expires_at(ttl)
 		params_seq = []
 		for key, value in pairs:
 			ek = self._encode_key(key)
@@ -642,11 +678,15 @@ class KVStore(MutableMapping[Any, Any]):
 		encoded = [self._encode_key(k).lookup_key for k in keys]
 		if not encoded:
 			return 0
-		placeholders = ", ".join("?" for _ in encoded)
-		cursor = Database.execute(
-			f"DELETE FROM {self._table} WHERE namespace = ? AND lookup_key IN ({placeholders})", [self._namespace, *encoded]
-		)
-		return cursor.rowcount
+		total = 0
+		with Database.transaction():
+			for start in range(0, len(encoded), _SQLITE_BATCH_SIZE):
+				chunk = encoded[start : start + _SQLITE_BATCH_SIZE]
+				placeholders = ", ".join("?" for _ in chunk)
+				total += Database.execute(
+					f"DELETE FROM {self._table} WHERE namespace = ? AND lookup_key IN ({placeholders})", [self._namespace, *chunk]
+				).rowcount
+		return total
 
 	def get_many(
 		self, *keys: Any, return_type: MultiGetReturn = "dict", default: Any = _MISSING, skip_missing: bool = False
@@ -659,11 +699,16 @@ class KVStore(MutableMapping[Any, Any]):
 		if not keys:
 			return {} if return_type == "dict" else ()
 		encoded_pairs = [(k, self._encode_key(k)) for k in keys]
-		placeholders = ", ".join("?" for _ in encoded_pairs)
-		rows_raw = Database.fetchall(
-			f"SELECT * FROM {self._table} WHERE namespace = ? AND lookup_key IN ({placeholders})",
-			[self._namespace, *[enc.lookup_key for _, enc in encoded_pairs]],
-		)
+		rows_raw = []
+		for start in range(0, len(encoded_pairs), _SQLITE_BATCH_SIZE):
+			chunk = encoded_pairs[start : start + _SQLITE_BATCH_SIZE]
+			placeholders = ", ".join("?" for _ in chunk)
+			rows_raw.extend(
+				Database.fetchall(
+					f"SELECT * FROM {self._table} WHERE namespace = ? AND lookup_key IN ({placeholders})",
+					[self._namespace, *[enc.lookup_key for _, enc in chunk]],
+				)
+			)
 		now = self._now()
 		rows = {bytes(row["lookup_key"]): row for row in rows_raw if row["expires_at"] is None or row["expires_at"] > now}
 		pairs: list[tuple[Any, Any]] = []
@@ -698,9 +743,12 @@ class KVStore(MutableMapping[Any, Any]):
 			if self._resolved_key_type is None:
 				return {} if return_type == "dict" else ()
 
-		column = _SORTABLE_COLUMNS[self._resolved_key_format]
+		key_format = self._resolved_key_format
+		if key_format is None:
+			raise RuntimeError("resolved key type has no sortable format")
+		column = _SORTABLE_COLUMNS[key_format]
 		where = ["namespace = ?", "key_format = ?", _NOT_EXPIRED]
-		params: list[Any] = [self._namespace, self._resolved_key_format, self._now()]
+		params: list[Any] = [self._namespace, key_format, self._now()]
 		for bound, op in ((start, ">="), (stop, "<")):
 			if bound is not None:
 				if type(bound) is not self._resolved_key_type:
@@ -743,6 +791,7 @@ class KVStore(MutableMapping[Any, Any]):
 
 		store.prefix("user:")  # {"user:1": ..., "user:2": ...}
 		"""
+		self._validate_limit(limit)
 		where, params = self._prefix_where(prefix)
 		sql = f"SELECT * FROM {self._table} WHERE {where} ORDER BY key_text {'DESC' if reverse else 'ASC'}"
 		if limit is not None:
@@ -752,6 +801,7 @@ class KVStore(MutableMapping[Any, Any]):
 
 	def prefix_keys(self, prefix: str, *, limit: int | None = None) -> list[str]:
 		"""Only the keys matching `prefix` (values not loaded)."""
+		self._validate_limit(limit)
 		where, params = self._prefix_where(prefix)
 		sql = f"SELECT key_text FROM {self._table} WHERE {where} ORDER BY key_text ASC"
 		if limit is not None:
@@ -784,6 +834,7 @@ class KVStore(MutableMapping[Any, Any]):
 		store.scan("user:*")
 		store.scan("cache:[0-9]*")
 		"""
+		self._validate_limit(limit)
 		if self._enforce and self._resolved_key_type is not None and self._resolved_key_type is not str:
 			raise TypeError("scan() requires string keys")
 		sql = (

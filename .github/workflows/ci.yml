@@ -32,12 +32,11 @@ jobs:
     - name: Ruff format check
       run: ruff format --check .
 
+    - name: Pyright type check
+      run: pyright obele
+
   test:
     runs-on: ${{ matrix.os }}
-    # 3.13 is the supported floor and gates the release. 3.14 runs for early
-    # warning only; drop the continue-on-error line to make it blocking once
-    # it has gone green.
-    continue-on-error: ${{ matrix.python-version == '3.14' }}
     strategy:
       fail-fast: false
       matrix:

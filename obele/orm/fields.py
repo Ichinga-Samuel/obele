@@ -116,20 +116,20 @@ class Field:
 		"""Return this field when accessed on the class, or the stored value when accessed on an instance."""
 		if instance is None:
 			return self
-		return instance.__dict__.get(self.attr_name)
+		return vars(instance).get(self.attr_name)
 
 	def __set__(self, instance: Model, value: Any) -> None:
 		"""Coerce and store the assigned value, allowing `None` only when the field permits it."""
-		if value is None and self._reject_null() is True:
-			instance.__dict__[self.attr_name] = value
+		if value is None:
+			self._reject_null()
+			vars(instance)[self.attr_name] = value
 			return
-		instance.__dict__[self.attr_name] = self.to_python(value)
+		vars(instance)[self.attr_name] = self.to_python(value)
 
-	def _reject_null(self) -> bool:
-		"""Raise `FieldValidationError` when `None` is disallowed; otherwise return `True`."""
+	def _reject_null(self) -> None:
+		"""Raise `FieldValidationError` when `None` is disallowed."""
 		if not self.nullable and not self.primary_key:
 			raise FieldValidationError(f"Field '{self.column_name}' does not allow None")
-		return True
 
 	def to_python(self, value: Any) -> Any:
 		"""Convert `value` coming from the database (or user) to the Python type."""
@@ -146,7 +146,8 @@ class Field:
 
 	def validate(self, value: Any) -> None:
 		"""Validate `value` against this field's constraints (pre-write)."""
-		if value is None and self._reject_null() is True:
+		if value is None:
+			self._reject_null()
 			return
 		if not isinstance(value, self.python_type):
 			raise FieldValidationError(f"Expected {self.python_type.__name__} for field '{self.column_name}', got {type(value).__name__}")
@@ -218,8 +219,16 @@ class IntegerField(_BoundedNumericMixin, Field):
 		super().__init__(**kwargs)
 		self._init_bounds(min_value, max_value)
 
+	def to_python(self, value: Any) -> int:
+		"""Convert to `int` without silently accepting booleans."""
+		if isinstance(value, bool):
+			raise FieldValidationError(f"Expected int for field '{self.column_name}', got bool")
+		return super().to_python(value)
+
 	def validate(self, value: Any) -> None:
 		"""Validate as an `int` and enforce the configured numeric bounds."""
+		if isinstance(value, bool):
+			raise FieldValidationError(f"Expected int for field '{self.column_name}', got bool")
 		super().validate(value)
 		if value is not None:
 			self._check_bounds(value)
@@ -260,6 +269,8 @@ class RealField(_BoundedNumericMixin, Field):
 
 	def to_python(self, value: Any) -> float:
 		"""Convert numeric input to `float`, deferring to the base conversion otherwise."""
+		if isinstance(value, bool):
+			raise FieldValidationError(f"Expected float for field '{self.column_name}', got bool")
 		if isinstance(value, (int, float)):
 			return float(value)
 		return super().to_python(value)
@@ -268,7 +279,7 @@ class RealField(_BoundedNumericMixin, Field):
 		"""Accept any real number (`int` or `float`), enforce bounds, and run validators against the float value."""
 		if value is None:
 			return super().validate(value)
-		if not isinstance(value, (int, float)):
+		if isinstance(value, bool) or not isinstance(value, (int, float)):
 			raise FieldValidationError(f"Expected float for field '{self.column_name}', got {type(value).__name__}")
 		self._check_bounds(value)
 		for validator in self.validators:
@@ -344,10 +355,18 @@ class BooleanField(Field):
 	python_type = bool
 
 	def to_python(self, value: Any) -> bool:
-		"""Convert `value` to `bool`, treating the strings `"1"`/`"true"`/`"yes"` (any case) as true."""
+		"""Convert standard boolean strings and integer flags to `bool`."""
+		if isinstance(value, bool):
+			return value
 		if isinstance(value, str):
-			return value.lower() in ("1", "true", "yes")
-		return bool(value)
+			normalized = value.strip().lower()
+			if normalized in ("1", "true", "yes", "on"):
+				return True
+			if normalized in ("0", "false", "no", "off"):
+				return False
+		if isinstance(value, int) and value in (0, 1):
+			return bool(value)
+		raise FieldValidationError(f"Cannot convert {value!r} to bool for field '{self.column_name}'")
 
 	def to_db(self, value: Any) -> int | None:
 		"""Store the boolean as SQLite integer `0` or `1` (`None` passes through)."""
@@ -369,7 +388,10 @@ class DateTimeField(Field):
 		if isinstance(value, datetime.datetime):
 			return value
 		if isinstance(value, str):
-			return datetime.datetime.fromisoformat(value)
+			try:
+				return datetime.datetime.fromisoformat(value)
+			except ValueError as exc:
+				raise FieldValidationError(f"Cannot convert {value!r} to datetime for field '{self.column_name}'") from exc
 		raise FieldValidationError(f"Cannot convert {value!r} to datetime for field '{self.column_name}'")
 
 	def to_db(self, value: Any) -> str | None:
@@ -394,7 +416,10 @@ class DateField(Field):
 		if isinstance(value, datetime.date):
 			return value
 		if isinstance(value, str):
-			return datetime.date.fromisoformat(value)
+			try:
+				return datetime.date.fromisoformat(value)
+			except ValueError as exc:
+				raise FieldValidationError(f"Cannot convert {value!r} to date for field '{self.column_name}'") from exc
 		raise FieldValidationError(f"Cannot convert {value!r} to date for field '{self.column_name}'")
 
 	def to_db(self, value: Any) -> str | None:
@@ -417,7 +442,10 @@ class TimeField(Field):
 		if isinstance(value, datetime.time):
 			return value
 		if isinstance(value, str):
-			return datetime.time.fromisoformat(value)
+			try:
+				return datetime.time.fromisoformat(value)
+			except ValueError as exc:
+				raise FieldValidationError(f"Cannot convert {value!r} to time for field '{self.column_name}'") from exc
 		raise FieldValidationError(f"Cannot convert {value!r} to time for field '{self.column_name}'")
 
 	def to_db(self, value: Any) -> str | None:
@@ -443,9 +471,12 @@ class TimestampField(Field):
 		if isinstance(value, datetime.datetime):
 			return value
 		if isinstance(value, (int, float)):
-			return datetime.datetime.fromtimestamp(value, tz=datetime.timezone.utc)
+			return datetime.datetime.fromtimestamp(value, tz=datetime.UTC)
 		if isinstance(value, str):
-			return datetime.datetime.fromisoformat(value)
+			try:
+				return datetime.datetime.fromisoformat(value)
+			except ValueError as exc:
+				raise FieldValidationError(f"Cannot convert {value!r} to datetime for field '{self.column_name}'") from exc
 		raise FieldValidationError(f"Cannot convert {value!r} to datetime for field '{self.column_name}'")
 
 	def to_db(self, value: Any) -> int | None:
@@ -462,7 +493,7 @@ class TimestampField(Field):
 		"""Accept a `datetime` or numeric epoch value, then run extra validators."""
 		if value is None:
 			return self._reject_null()
-		if not isinstance(value, (datetime.datetime, int, float)):
+		if isinstance(value, bool) or not isinstance(value, (datetime.datetime, int, float)):
 			raise FieldValidationError(f"Expected datetime or numeric for field '{self.column_name}', got {type(value).__name__}")
 		self._run_extra_validation(value)
 
@@ -548,28 +579,29 @@ class ForeignKeyField(Field):
 		"""Return the cached related instance if hydrated, otherwise the stored primary-key value."""
 		if instance is None:
 			return self
-		cached = instance.__dict__.get(self.cache_attr_name)
+		cached = vars(instance).get(self.cache_attr_name)
 		if cached is not None:
 			return cached
-		return instance.__dict__.get(self.attr_name)
+		return vars(instance).get(self.attr_name)
 
 	def __set__(self, instance: Model, value: Any) -> None:
 		"""Assign either a related instance (caching it and storing its PK) or a raw primary-key value."""
-		if value is None and self._reject_null():
-			instance.__dict__.pop(self.cache_attr_name, None)
-			instance.__dict__[self.attr_name] = None
+		if value is None:
+			self._reject_null()
+			vars(instance).pop(self.cache_attr_name, None)
+			vars(instance)[self.attr_name] = None
 			return
 		related = self.related_model
 		if isinstance(value, related):
-			instance.__dict__[self.attr_name] = self._instance_pk(value)
-			instance.__dict__[self.cache_attr_name] = value
+			vars(instance)[self.attr_name] = self._instance_pk(value)
+			vars(instance)[self.cache_attr_name] = value
 			return
-		instance.__dict__.pop(self.cache_attr_name, None)
-		instance.__dict__[self.attr_name] = self.to_python(value)
+		vars(instance).pop(self.cache_attr_name, None)
+		vars(instance)[self.attr_name] = self.to_python(value)
 
 	def _instance_pk(self, value: Model) -> Any:
 		"""Return the primary key of a saved instance, raising if it has not yet been persisted."""
-		pk_value = value.__dict__.get(value._pk_name)
+		pk_value = vars(value).get(value._pk_name)
 		if pk_value is None:
 			raise FieldValidationError(f"Cannot assign unsaved {type(value).__name__} to '{self.column_name}'")
 		return pk_value
@@ -592,7 +624,7 @@ class ForeignKeyField(Field):
 			base = super().column_ddl()
 			self._cached_ddl = None  # base cached itself; rebuild with the reference
 			related = self.related_model
-			self._cached_ddl = f"{base} REFERENCES {related.table_name}({related._pk_field.column_name}) ON DELETE {self.on_delete}"
+			self._cached_ddl = f"{base} REFERENCES {related.table_name}({related._pk_col}) ON DELETE {self.on_delete}"
 		return self._cached_ddl
 
 	def validate(self, value: Any) -> None:
@@ -672,9 +704,9 @@ class EnumField(Field):
 		"""Store the resolved enum member, allowing `None` only when the field permits it."""
 		if value is None:
 			self._reject_null()
-			instance.__dict__[self.attr_name] = None
+			vars(instance)[self.attr_name] = None
 			return
-		instance.__dict__[self.attr_name] = self.to_python(value)
+		vars(instance)[self.attr_name] = self.to_python(value)
 
 
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")

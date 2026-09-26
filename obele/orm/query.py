@@ -10,8 +10,9 @@ thread, so they compose with `async with Database.transaction()`.
 from __future__ import annotations
 
 import functools
+from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator
+from typing import TYPE_CHECKING, Any
 
 from .database import Database, athread, awrite
 from .exceptions import MultipleResultsError, RecordNotFoundError
@@ -46,6 +47,8 @@ _LOOKUPS: dict[str, str] = {
 }
 
 _LIKE_ESCAPE_CHAR = "\\"
+_ARITHMETIC_OPERATORS = frozenset({"+", "-", "*", "/", "%"})
+_JOIN_TYPES = frozenset({"INNER", "LEFT", "LEFT OUTER"})
 
 _LIKE_PATTERNS: dict[str, str] = {
 	"contains": "%{v}%",
@@ -166,6 +169,8 @@ class CombinedExpression(Expression):
 
 	def __init__(self, lhs: Any, op: str, rhs: Any) -> None:
 		"""Store the left operand, operator, and right operand."""
+		if op not in _ARITHMETIC_OPERATORS:
+			raise ValueError(f"Unsupported arithmetic operator: {op!r}")
 		self.lhs = lhs
 		self.op = op
 		self.rhs = rhs
@@ -228,7 +233,7 @@ class Func(Expression):
 
 	def __init__(self, name: str, *args: Any, is_aggregate: bool = False) -> None:
 		"""Store the function `name`, positional `args`, and aggregate flag."""
-		self.name = name
+		self.name = validate_identifier(name, kind="function name")
 		self.args = args
 		self.is_aggregate = is_aggregate
 
@@ -380,14 +385,19 @@ class QuerySet:
 				raise ValueError("QuerySet slicing does not support negative indexes")
 			qs = self._clone()
 			qs._offset_val = (self._offset_val or 0) + start if start else self._offset_val
-			if item.stop is not None:
-				qs._limit_val = max(0, item.stop - start)
+			requested = max(0, item.stop - start) if item.stop is not None else None
+			remaining = max(0, self._limit_val - start) if self._limit_val is not None else None
+			limits = [value for value in (requested, remaining) if value is not None]
+			qs._limit_val = min(limits) if limits else None
 			return qs
 		if item < 0:
 			raise ValueError("QuerySet indexing does not support negative indexes")
 		qs = self._clone()
 		qs._offset_val = (self._offset_val or 0) + item
-		qs._limit_val = 1
+		if self._limit_val is not None:
+			qs._limit_val = 0 if item >= self._limit_val else 1
+		else:
+			qs._limit_val = 1
 		results = qs.all()
 		if not results:
 			raise IndexError("QuerySet index out of range")
@@ -539,7 +549,7 @@ class QuerySet:
 		"""Explicitly join on a relation (forward FK or reverse)."""
 		self._assert_composable("join()")
 		qs = self._clone()
-		qs._ensure_join(tuple(relation_name.split("__")), join_type=join_type)
+		qs._ensure_join(tuple(relation_name.split("__")), join_type=join_type.upper())
 		return qs
 
 	def select_related(self, *fk_fields: str) -> QuerySet:
@@ -678,7 +688,7 @@ class QuerySet:
 
 		group_by_cols = list(self._group_by_fields)
 		if not group_by_cols and include_annotations and any(expr.is_aggregate for expr in self._annotations.values()):
-			group_by_cols.append(f"{self.model_cls.table_name}.{self.model_cls._pk_field.column_name}")
+			group_by_cols.append(f"{self.model_cls.table_name}.{self.model_cls._pk_col}")
 		if group_by_cols:
 			parts.append(f"GROUP BY {', '.join(group_by_cols)}")
 
@@ -710,7 +720,7 @@ class QuerySet:
 		"""Return `EXPLAIN QUERY PLAN` output for debugging."""
 		sql, params = self._build_select()
 		rows = Database.fetchall(f"EXPLAIN QUERY PLAN {sql}", params)
-		return "\n".join(f"  {row['detail']}" if "detail" in row.keys() else str(dict(row)) for row in rows)
+		return "\n".join(f"  {row['detail']}" if "detail" in row else str(dict(row)) for row in rows)
 
 	def _row_to_instance(self, row: Any) -> Model:
 		"""Hydrate a DB `row` into a model instance, including selected relations."""
@@ -728,19 +738,24 @@ class QuerySet:
 				continue
 			related_instance = join_spec.related_model._from_row(related_row)
 			fk_field = self.model_cls._fields[relation_name]
-			instance.__dict__[fk_field.cache_attr_name] = related_instance
+			if not isinstance(fk_field, ForeignKeyField):
+				raise RuntimeError(f"selected relation {relation_name!r} is not a foreign key")
+			vars(instance)[fk_field.cache_attr_name] = related_instance
 		return instance
 
 	def _row_to_values(self, row: Any) -> Any:
 		"""Convert a DB `row` into a dict, tuple, or flat value per `values` mode."""
 		row_dict = dict(row)
 		fields = self._values_fields
+		if fields is None:
+			raise RuntimeError("values row converter used without projected fields")
 
 		def value_of(name: str) -> Any:
-			"""Look up `name` in the row by column name, then by raw key."""
+			"""Look up and deserialize `name` by column name, then by raw key."""
 			field = self.model_cls._fields.get(name)
 			if field is not None and field.column_name in row_dict:
-				return row_dict[field.column_name]
+				raw = row_dict[field.column_name]
+				return field.to_python(raw) if raw is not None else None
 			return row_dict.get(name)
 
 		if self._values_flat:
@@ -766,7 +781,9 @@ class QuerySet:
 
 	def first(self) -> Any:
 		"""Return the first result or `None`."""
-		for item in self.limit(1).iterator():
+		qs = self._clone()
+		qs._limit_val = min(qs._limit_val, 1) if qs._limit_val is not None else 1
+		for item in qs.iterator():
 			return item
 		return None
 
@@ -793,7 +810,7 @@ class QuerySet:
 	def get(self, **kwargs: Any) -> Model:
 		"""Return exactly one result; raises on zero or multiple matches."""
 		qs = self.filter(**kwargs) if kwargs else self._clone()
-		qs._limit_val = 2
+		qs._limit_val = min(qs._limit_val, 2) if qs._limit_val is not None else 2
 		results = list(qs.iterator())
 		if not results:
 			raise RecordNotFoundError(f"No {self.model_cls.__name__} matches the given query")
@@ -836,7 +853,7 @@ class QuerySet:
 		"""
 		name = field or self.model_cls._pk_name
 		qs = self.filter(**{f"{name}__in": list(values)}) if values is not None else self
-		return {instance.__dict__.get(name): instance for instance in qs.iterator()}
+		return {vars(instance).get(name): instance for instance in qs.iterator()}
 
 	async def ain_bulk(self, values: Any = None, *, field: str | None = None) -> dict[Any, Model]:
 		"""Async version of `in_bulk`."""
@@ -844,6 +861,8 @@ class QuerySet:
 
 	def iterator(self, chunk_size: int = 2000) -> Iterator:
 		"""Stream results without materializing the full list."""
+		if chunk_size < 1:
+			raise ValueError("chunk_size must be >= 1")
 		sql, params = self._build_select()
 		cursor = Database.execute_read(sql, params)
 		converter = self._converter()
@@ -856,6 +875,8 @@ class QuerySet:
 
 	async def aiterator(self, chunk_size: int = 2000) -> AsyncIterator:
 		"""Async streaming iteration (chunked fetches on a worker thread)."""
+		if chunk_size < 1:
+			raise ValueError("chunk_size must be >= 1")
 		sql, params = self._build_select()
 		cursor = await athread(Database.execute_read, sql, params)
 		converter = self._converter()
@@ -932,9 +953,9 @@ class QuerySet:
 			related_items = descriptor.related_model.filter(**{f"{fk_field_name}__in": pk_values}).all()
 			grouped: dict[Any, list] = {}
 			for item in related_items:
-				grouped.setdefault(item.__dict__.get(fk_field_name), []).append(item)
+				grouped.setdefault(vars(item).get(fk_field_name), []).append(item)
 			for inst in instances:
-				inst.__dict__[f"_prefetch_{relation_name}"] = grouped.get(inst.pk, [])
+				vars(inst)[f"_prefetch_{relation_name}"] = grouped.get(inst.pk, [])
 
 	def update(self, *, validate: bool = True, **kwargs: Any) -> int:
 		"""Bulk UPDATE matching rows; supports expressions.  Returns affected count:
@@ -944,6 +965,7 @@ class QuerySet:
 		if not kwargs:
 			raise ValueError("update() requires at least one field")
 		self._assert_composable("update()")
+		self._assert_bulk_mutation_supported("update()")
 		if self._join_specs:
 			raise ValueError("update() does not support joined filters")
 		set_parts: list[str] = []
@@ -980,6 +1002,7 @@ class QuerySet:
 	def delete(self) -> int:
 		"""Bulk DELETE matching rows.  Returns the number of rows removed."""
 		self._assert_composable("delete()")
+		self._assert_bulk_mutation_supported("delete()")
 		if self._join_specs:
 			raise ValueError("delete() does not support joined filters")
 		sql = f"DELETE FROM {self.model_cls.table_name}"
@@ -989,6 +1012,13 @@ class QuerySet:
 			for _, frag_params in self._where_fragments:
 				params.extend(frag_params)
 		return Database.execute(sql, params).rowcount
+
+	def _assert_bulk_mutation_supported(self, operation: str) -> None:
+		"""Reject query modifiers that a bulk UPDATE/DELETE cannot honor."""
+		if self._limit_val is not None or self._offset_val is not None:
+			raise ValueError(f"{operation} does not support limit() or offset()")
+		if self._group_by_fields or self._having_fragments:
+			raise ValueError(f"{operation} does not support group_by() or having()")
 
 	async def adelete(self) -> int:
 		"""Async version of `delete`."""
@@ -1003,6 +1033,8 @@ class QuerySet:
 
 	def _compile_q(self, expression: Q) -> tuple[str, list[Any]]:
 		"""Compile a `Q` tree into an SQL fragment and its parameters."""
+		if expression.connector not in ("AND", "OR"):
+			raise ValueError(f"Unsupported Q connector: {expression.connector!r}")
 		compiled_children: list[str] = []
 		params: list[Any] = []
 		for child in expression.children:
@@ -1090,6 +1122,11 @@ class QuerySet:
 
 	def _ensure_join(self, path: tuple[str, ...], *, join_type: str = "LEFT") -> _JoinSpec:
 		"""Return (creating and caching if needed) the `_JoinSpec` for relation `path`."""
+		join_type = join_type.upper()
+		if join_type not in _JOIN_TYPES:
+			raise ValueError(f"Unsupported join type: {join_type!r}")
+		if not path:
+			raise ValueError("relation path cannot be empty")
 		existing = self._join_map.get(path)
 		if existing is not None:
 			return existing
@@ -1101,7 +1138,7 @@ class QuerySet:
 			parent_model = parent_join.related_model
 			parent_alias = parent_join.alias
 
-		relation_name = path[-1]
+		relation_name = next(reversed(path))
 		alias = f"jt{len(self._join_specs)}"
 
 		if relation_name in parent_model._fields:
@@ -1111,7 +1148,7 @@ class QuerySet:
 			related_model = field_obj.related_model
 			sql = (
 				f"{join_type} JOIN {related_model.table_name} AS {alias} "
-				f"ON {parent_alias}.{field_obj.column_name} = {alias}.{related_model._pk_field.column_name}"
+				f"ON {parent_alias}.{field_obj.column_name} = {alias}.{related_model._pk_col}"
 			)
 			join_spec = _JoinSpec(
 				path=path,
@@ -1130,7 +1167,7 @@ class QuerySet:
 			fk_field = related_model._fields[descriptor.field_name]
 			sql = (
 				f"{join_type} JOIN {related_model.table_name} AS {alias} "
-				f"ON {alias}.{fk_field.column_name} = {parent_alias}.{parent_model._pk_field.column_name}"
+				f"ON {alias}.{fk_field.column_name} = {parent_alias}.{parent_model._pk_col}"
 			)
 			join_spec = _JoinSpec(
 				path=path,
@@ -1154,7 +1191,7 @@ def _compile_in(qs: QuerySet, col: str, field_obj: Any, value: Any) -> tuple[str
 	if isinstance(value, Subquery):
 		sub_sql, sub_params = value.as_sql(qs)
 		return f"{col} IN ({sub_sql})", sub_params
-	values = list(value) if isinstance(value, (list, tuple, set, frozenset)) else [value]
+	values = list(value) if isinstance(value, Iterable) and not isinstance(value, (str, bytes, bytearray, memoryview)) else [value]
 	if not values:
 		return "0=1", []
 	placeholders = ", ".join("?" for _ in values)
@@ -1164,7 +1201,12 @@ def _compile_in(qs: QuerySet, col: str, field_obj: Any, value: Any) -> tuple[str
 
 def _compile_not_in(qs: QuerySet, col: str, field_obj: Any, value: Any) -> tuple[str, list[Any]]:
 	"""Compile a `not_in` lookup against an iterable of values."""
-	values = list(value) if isinstance(value, (list, tuple, set, frozenset)) else [value]
+	if isinstance(value, QuerySet):
+		value = Subquery(value)
+	if isinstance(value, Subquery):
+		sub_sql, sub_params = value.as_sql(qs)
+		return f"{col} NOT IN ({sub_sql})", sub_params
+	values = list(value) if isinstance(value, Iterable) and not isinstance(value, (str, bytes, bytearray, memoryview)) else [value]
 	if not values:
 		return "1=1", []
 	placeholders = ", ".join("?" for _ in values)

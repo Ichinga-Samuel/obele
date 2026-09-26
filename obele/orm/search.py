@@ -22,7 +22,8 @@ import functools
 from typing import TYPE_CHECKING, Any
 
 from .database import Database, athread, awrite
-from .sql import validate_identifier
+from .fields import TextField
+from .sql import quote_sql_string, validate_identifier
 
 if TYPE_CHECKING:
 	from .model import Model
@@ -66,23 +67,26 @@ class SearchIndex:
 			field_obj = model_cls._fields.get(name)
 			if field_obj is None:
 				raise ValueError(f"Unknown field {name!r} on {model_cls.__name__}")
+			if not isinstance(field_obj, TextField):
+				raise TypeError(f"Search field {name!r} must be a TextField")
 			self._field_columns.append(field_obj.column_name)
 
 	def _create_sqls(self) -> list[str]:
 		"""Build the DDL for the FTS5 table and, when synced, its sync triggers."""
 		columns = ", ".join(self._field_columns)
 		source = self.model_cls.table_name
-		pk_col = self.model_cls._pk_field.column_name
+		pk_col = self.model_cls._pk_col
 		fts = self.fts_table
+		tokenizer = quote_sql_string(self.tokenizer)
 		if not self.content_sync:
-			return [f"CREATE VIRTUAL TABLE IF NOT EXISTS {fts} USING fts5({columns}, tokenize={self.tokenizer!r})"]
+			return [f"CREATE VIRTUAL TABLE IF NOT EXISTS {fts} USING fts5({columns}, tokenize={tokenizer})"]
 
 		new_cols = ", ".join(f"new.{c}" for c in self._field_columns)
 		old_cols = ", ".join(f"old.{c}" for c in self._field_columns)
 		return [
 			f"CREATE VIRTUAL TABLE IF NOT EXISTS {fts} "
-			f"USING fts5({columns}, content={source!r}, "
-			f"content_rowid={pk_col!r}, tokenize={self.tokenizer!r})",
+			f"USING fts5({columns}, content={quote_sql_string(source)}, "
+			f"content_rowid={quote_sql_string(pk_col)}, tokenize={tokenizer})",
 			f"""CREATE TRIGGER IF NOT EXISTS {fts}_ai AFTER INSERT ON {source} BEGIN
                 INSERT INTO {fts}(rowid, {columns}) VALUES (new.{pk_col}, {new_cols});
             END""",
@@ -97,8 +101,9 @@ class SearchIndex:
 
 	def create(self) -> None:
 		"""Create the FTS5 virtual table (and sync triggers)."""
-		for sql in self._create_sqls():
-			Database.execute(sql)
+		with Database.transaction():
+			for sql in self._create_sqls():
+				Database.execute(sql)
 
 	async def acreate(self) -> None:
 		"""Async version of `create`."""
@@ -106,9 +111,10 @@ class SearchIndex:
 
 	def drop(self) -> None:
 		"""Drop the FTS5 virtual table and its triggers."""
-		for suffix in ("ai", "ad", "au"):
-			Database.execute(f"DROP TRIGGER IF EXISTS {self.fts_table}_{suffix}")
-		Database.execute(f"DROP TABLE IF EXISTS {self.fts_table}")
+		with Database.transaction():
+			for suffix in ("ai", "ad", "au"):
+				Database.execute(f"DROP TRIGGER IF EXISTS {self.fts_table}_{suffix}")
+			Database.execute(f"DROP TABLE IF EXISTS {self.fts_table}")
 
 	async def adrop(self) -> None:
 		"""Async version of `drop`."""
@@ -140,11 +146,15 @@ class SearchIndex:
 		"""
 		if not query or not query.strip():
 			return []
+		if limit is not None and limit < 0:
+			raise ValueError("limit must be >= 0")
+		if offset is not None and offset < 0:
+			raise ValueError("offset must be >= 0")
 		source = self.model_cls.table_name
 		fts = self.fts_table
 		sql = (
 			f"SELECT {source}.* FROM {source} "
-			f"INNER JOIN {fts} ON {source}.{self.model_cls._pk_field.column_name} = {fts}.rowid "
+			f"INNER JOIN {fts} ON {source}.{self.model_cls._pk_col} = {fts}.rowid "
 			f"WHERE {fts} MATCH ? ORDER BY {fts}.rank"
 		)
 		params: list[Any] = [query]
