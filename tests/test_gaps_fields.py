@@ -828,11 +828,10 @@ class TestPackageFacade:
 			defining = importlib.import_module(f"obele.orm.{module}")
 			assert getattr(obele, name) is getattr(obele.orm, name) is getattr(defining, name), name
 
-	def test_version_is_single_sourced(self):
-		"""foundations.md Findings G1 (_identity.py L8-L9): the build reads the version from `obele._identity.__version__`."""
+	def test_pyproject_version_matches_the_package_version(self):
+		"""foundations.md Findings G1 (_identity.py L8-L9): the static `project.version` equals `obele._identity.__version__`."""
 		pyproject = tomllib.loads((pathlib.Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
-		assert pyproject["tool"]["setuptools"]["dynamic"]["version"] == {"attr": "obele._identity.__version__"}
-		assert "version" in pyproject["project"]["dynamic"] and "version" not in pyproject["project"]
+		assert pyproject["project"]["version"] == _identity.__version__
 		assert obele.__version__ is _identity.__version__
 
 

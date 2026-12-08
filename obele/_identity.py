@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 PACKAGE_NAME = "obele"
-# Single source of truth for the release version; pyproject reads this attribute.
+# Release version. Keep in sync with `project.version` in pyproject.toml; a test checks they match.
 __version__ = "2.0.0"
 CLI_PROGRAM = f"{PACKAGE_NAME}-orm"
 DATABASE_ENV_VAR = "OBELE_DATABASE"
