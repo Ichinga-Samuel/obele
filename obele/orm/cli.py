@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import os
+import sys
 from collections.abc import Sequence
 from types import ModuleType
 from typing import Any
 
 from .._identity import CLI_PROGRAM, PACKAGE_NAME
 from .database import Database
-from .model import Model, _toposort_models
+from .exceptions import MigrationError, ORMError
+from .model import Model, _model_key, _toposort_models
+from .sql import validate_identifier
 
 
 def _coerce_scalar(value: str) -> Any:
@@ -63,11 +67,6 @@ def _parse_rename_spec(raw: str) -> tuple[str, str, str]:
 	return model_ref, field_name, old_column
 
 
-def _qualified_model_name(model_cls: type[Model]) -> str:
-	"""Return the module-qualified name of a model as `module:ClassName`."""
-	return f"{model_cls.__module__}:{model_cls.__name__}"
-
-
 def _import_modules(module_names: Sequence[str]) -> list[ModuleType]:
 	"""Import each named module, preserving order.
 
@@ -76,10 +75,16 @@ def _import_modules(module_names: Sequence[str]) -> list[ModuleType]:
 	"""
 	modules: list[ModuleType] = []
 	for module_name in module_names:
+		if module_name.startswith("."):
+			raise ValueError(f"Module names must be absolute, got {module_name!r}")
 		try:
 			modules.append(importlib.import_module(module_name))
-		except ImportError as exc:
-			raise ValueError(f"Could not import module {module_name!r}") from exc
+		except ImportError as exc:  # the module itself, or something it imports, is missing
+			raise ValueError(f"Could not import module {module_name!r}: {exc}") from exc
+		except ValueError as exc:
+			# Raised by the module's own code (an invalid model definition, say).  Unnamed, it would
+			# be reported as if a command-line argument were wrong.
+			raise ValueError(f"Could not import module {module_name!r}: {type(exc).__name__}: {exc}") from exc
 	return modules
 
 
@@ -115,15 +120,10 @@ def _resolve_model_spec(spec: str) -> type[Model]:
 
 def _dedupe_models(models: Sequence[type[Model]]) -> list[type[Model]]:
 	"""Return the models with duplicates removed, keeping first occurrence by qualified name."""
-	seen: set[str] = set()
-	unique: list[type[Model]] = []
+	unique: dict[str, type[Model]] = {}
 	for model_cls in models:
-		key = _qualified_model_name(model_cls)
-		if key in seen:
-			continue
-		seen.add(key)
-		unique.append(model_cls)
-	return unique
+		unique.setdefault(_model_key(model_cls), model_cls)
+	return list(unique.values())
 
 
 def _discover_models(module_names: Sequence[str], model_specs: Sequence[str]) -> list[type[Model]]:
@@ -149,11 +149,15 @@ def _resolve_model_reference(model_ref: str, models: Sequence[type[Model]]) -> t
 	Raises:
 		ValueError: If `model_ref` matches no model or is ambiguous across models.
 	"""
-	matches = [model_cls for model_cls in models if model_ref in {model_cls.__name__, _qualified_model_name(model_cls)}]
+	matches = [
+		model_cls
+		for model_cls in models
+		if model_ref in {model_cls.__name__, _model_key(model_cls), f"{model_cls.__module__}.{model_cls.__name__}"}
+	]
 	if not matches:
 		raise ValueError(f"Unknown model reference {model_ref!r} in rename spec")
 	if len(matches) > 1:
-		raise ValueError(f"Ambiguous model reference {model_ref!r}; use module-qualified syntax")
+		raise ValueError(f"Ambiguous model reference {model_ref!r}; use 'package.module:Class' (or 'package.module.Class')")
 	return matches[0]
 
 
@@ -168,7 +172,9 @@ def _group_renames(rename_specs: Sequence[str], models: Sequence[type[Model]]) -
 		model_ref, field_name, old_column = _parse_rename_spec(raw_spec)
 		model_cls = _resolve_model_reference(model_ref, models)
 		if field_name not in model_cls._fields:
-			raise ValueError(f"Unknown field {field_name!r} for model {_qualified_model_name(model_cls)}")
+			raise ValueError(f"Unknown field {field_name!r} for model {_model_key(model_cls)}")
+		# Checked here, before any table is touched, so a bad spec cannot leave a partial migration.
+		validate_identifier(old_column, kind="old column name")
 		grouped.setdefault(model_cls, {})[field_name] = old_column
 	return grouped
 
@@ -202,6 +208,11 @@ def _build_parser() -> argparse.ArgumentParser:
 		help="Map a new field name to an old column name during migration",
 	)
 	migrate_parser.add_argument("--no-create-if-missing", action="store_true", help="Fail instead of creating a missing table")
+	migrate_parser.add_argument(
+		"--allow-drop",
+		action="store_true",
+		help="Let a rebuild drop stored columns that no field maps to (by default such a migration fails and changes nothing)",
+	)
 	migrate_parser.add_argument("--quiet", action="store_true", help="Suppress per-model progress output")
 
 	list_parser = subparsers.add_parser("list-models", help="List models discovered from the provided module and model selectors")
@@ -222,18 +233,14 @@ def _ensure_selection(args: argparse.Namespace) -> None:
 
 def _parse_pragmas(values: Sequence[str]) -> dict[str, Any]:
 	"""Parse a sequence of `KEY=VALUE` pragma strings into a mapping of coerced values."""
-	pragmas: dict[str, Any] = {}
-	for raw in values:
-		key, value = _parse_key_value(raw, option_name="--pragma")
-		pragmas[key] = value
-	return pragmas
+	return dict(_parse_key_value(raw, option_name="--pragma") for raw in values)
 
 
 def _run_list_models(args: argparse.Namespace) -> int:
 	"""Print each discovered model in dependency order and return an exit code of 0."""
 	_ensure_selection(args)
 	for model_cls in _toposort_models(_discover_models(args.module, args.model)):
-		print(f"{_qualified_model_name(model_cls)} [{model_cls.table_name}]")
+		print(f"{_model_key(model_cls)} [{model_cls.table_name}]")
 	return 0
 
 
@@ -242,21 +249,51 @@ def _run_migrate(args: argparse.Namespace) -> int:
 
 	Configures the database with parsed pragmas, migrates each model applying any
 	rename mappings, and always closes the connection. Returns an exit code of 0.
+
+	All models are migrated inside one transaction with foreign-key enforcement
+	suspended, so a failure in any of them (a refused column drop, a bad rename,
+	a constraint violation) rolls every table back.  A line per model (created,
+	rebuilt, or up to date, plus any dropped columns) is printed once the
+	transaction has committed.
+
+	The model modules are imported inside a scope bound to the target database, so
+	database work a module does at import time (a module-level `KVStore`, say) lands
+	in the target instead of creating a stray default database file.  The global
+	database is reconfigured only once the arguments have been validated: a usage
+	error leaves the caller's database and its connections alone.
 	"""
 	_ensure_selection(args)
-	models = _toposort_models(_discover_models(args.module, args.model))
-	rename_map = _group_renames(args.rename, models)
+	if not args.database.strip():
+		# SQLite opens an empty path as a private temporary database: the migration would
+		# "succeed" and vanish (typically `--database "$UNSET_VARIABLE"`).
+		raise ValueError("--database must not be empty")
 	pragmas = _parse_pragmas(args.pragma)
 
+	with Database.using(args.database, pragmas):
+		models = _toposort_models(_discover_models(args.module, args.model))
+		rename_map = _group_renames(args.rename, models)
+	# After the imports: a module may have configured a database of its own.
 	Database.configure(args.database, pragmas=pragmas)
 	try:
-		for model_cls in models:
-			model_cls.migrate(rename_fields=rename_map.get(model_cls), create_if_missing=not args.no_create_if_missing)
-			if not args.quiet:
-				print(f"migrated {_qualified_model_name(model_cls)} [{model_cls.table_name}]")
+		lines: list[str] = []
+		with Database.transaction(foreign_keys=False):
+			for model_cls in models:
+				try:
+					outcome, dropped = model_cls._migrate(
+						rename_fields=rename_map.get(model_cls), create_if_missing=not args.no_create_if_missing, allow_drop=args.allow_drop
+					)
+				except ORMError as exc:
+					raise MigrationError(f"{_model_key(model_cls)}: {exc} (all tables were left unchanged)") from exc
+				line = f"{outcome} {_model_key(model_cls)} [{model_cls.table_name}]"
+				if dropped:
+					line += f" (dropped column(s): {', '.join(dropped)})"
+				lines.append(line)
+		if not args.quiet:
+			for line in lines:
+				print(line)
 		return 0
 	finally:
-		Database.close()
+		Database.close_all()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -266,9 +303,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 		argv: Argument list to parse; defaults to `sys.argv` when `None`.
 
 	Returns:
-		The process exit code; `ValueError` from a command is reported via
-		`parser.error` (which exits with status 2).
+		The process exit code.  Invalid arguments (`ValueError`) are reported
+		via `parser.error`, which exits with status 2; ORM failures such as
+		`MigrationError` are printed to stderr and return 1.
+
+	The current directory is importable (as with `python -m obele.orm`), so
+	`--module myapp.models` works from a project root.  Called in-process,
+	`migrate` reconfigures the global database (`Database.configure`) and
+	closes it when done.
 	"""
+	if os.getcwd() not in sys.path and "" not in sys.path:
+		sys.path.insert(0, os.getcwd())
 	parser = _build_parser()
 	args = parser.parse_args(list(argv) if argv is not None else None)
 	try:
@@ -278,6 +323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 			return _run_list_models(args)
 	except ValueError as exc:
 		parser.error(str(exc))
+	except ORMError as exc:
+		print(f"{CLI_PROGRAM}: error: {exc}", file=sys.stderr)
 	return 1
 
 

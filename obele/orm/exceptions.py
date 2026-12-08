@@ -6,7 +6,10 @@ class ORMError(Exception):
 
 
 class FieldValidationError(ORMError):
-	"""Raised when a field value fails validation (type mismatch, constraint violation)."""
+	"""Raised when a field value fails validation (type mismatch, constraint violation).
+
+	Also raised when a string foreign-key target cannot be resolved to a registered model.
+	"""
 
 
 class RecordNotFoundError(ORMError):
@@ -29,5 +32,8 @@ class MigrationError(ORMError):
 	"""Raised when a schema migration fails."""
 
 
-class ConfigurationError(ORMError):
-	"""Raised when Database.configure() is called with invalid arguments."""
+class ConfigurationError(ORMError, ValueError):
+	"""Raised when `Database.configure()` or `Database.using()` receives invalid settings (e.g. an unsafe PRAGMA).
+
+	Subclasses `ValueError` so callers that catch `ValueError` keep working.
+	"""

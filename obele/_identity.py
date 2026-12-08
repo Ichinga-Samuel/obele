@@ -6,12 +6,13 @@ import os
 
 PACKAGE_NAME = "obele"
 # Single source of truth for the release version; pyproject reads this attribute.
-__version__ = "1.0.2"
+__version__ = "2.0.0"
 CLI_PROGRAM = f"{PACKAGE_NAME}-orm"
 DATABASE_ENV_VAR = "OBELE_DATABASE"
+DEFAULT_DATABASE_PATH = f"{PACKAGE_NAME}.db"
 SAVEPOINT_PREFIX = f"{PACKAGE_NAME}_sp_"
 
 
 def default_database_path() -> str:
-	"""Resolve the default database path from the environment."""
-	return os.environ.get(DATABASE_ENV_VAR) or "DB.sqlite3"
+	"""Return the `OBELE_DATABASE` environment variable when set and non-empty, else `obele.db`."""
+	return os.environ.get(DATABASE_ENV_VAR) or DEFAULT_DATABASE_PATH

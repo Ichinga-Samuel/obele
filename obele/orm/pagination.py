@@ -14,8 +14,15 @@ Async versions live on the QuerySet (`apaginate` / `acursor_paginate`).
 from __future__ import annotations
 
 import math
+import sqlite3
+from collections.abc import Buffer, Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from .exceptions import FieldValidationError
+
+if TYPE_CHECKING:
+	from .query import QuerySet
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +37,7 @@ class Page:
 	has_next: bool
 	has_prev: bool
 
-	def __iter__(self):
+	def __iter__(self) -> Iterator[Any]:
 		"""Iterate over the items on this page."""
 		return iter(self.items)
 
@@ -54,7 +61,7 @@ class CursorPage:
 	start_cursor: Any
 	end_cursor: Any
 
-	def __iter__(self):
+	def __iter__(self) -> Iterator[Any]:
 		"""Iterate over the items on this page."""
 		return iter(self.items)
 
@@ -67,7 +74,7 @@ class CursorPage:
 		return f"<CursorPage items={len(self.items)} has_next={self.has_next} has_prev={self.has_prev}>"
 
 
-def paginate_queryset(queryset: Any, *, page: int = 1, per_page: int = 20) -> Page:
+def paginate_queryset(queryset: QuerySet, *, page: int = 1, per_page: int = 20) -> Page:
 	"""Offset-based pagination over `queryset` (1-indexed pages)."""
 	if page < 1:
 		raise ValueError("page must be >= 1")
@@ -81,38 +88,77 @@ def paginate_queryset(queryset: Any, *, page: int = 1, per_page: int = 20) -> Pa
 	return Page(items=items, page=page, per_page=per_page, total=total, pages=pages, has_next=page < pages, has_prev=page > 1)
 
 
+def _check_cursor(name: str, cursor: Any, field: str, field_obj: Any) -> None:
+	"""Reject a cursor that cannot be compared with the cursor column, before any query runs.
+
+	Cursors usually come back from a client, so a damaged one must fail as a plain
+	`ValueError` rather than as a binding error from the middle of the page queries.
+	"""
+	try:
+		stored = field_obj.to_db(cursor)
+	except (TypeError, ValueError, ArithmeticError, FieldValidationError) as exc:
+		raise ValueError(f"Invalid {name} cursor {cursor!r} for field '{field}'") from exc
+	if isinstance(stored, float):
+		valid = not math.isnan(stored)
+	elif isinstance(stored, int):
+		valid = -(2**63) <= stored < 2**63
+	elif isinstance(stored, str) and field_obj.sql_type in ("INTEGER", "REAL"):
+		# SQLite compares a numeric column with text numerically only when the text is a number
+		# (`"25"` pages like `25`); any other text sorts after every number, so the page would
+		# silently come back empty.
+		try:
+			valid = math.isfinite(float(stored)) and "_" not in stored
+		except ValueError:
+			valid = False
+	else:  # the other values sqlite3 binds: text, buffers (bytes, `array`, ...), and what it adapts (`register_adapter`, `__conform__`)
+		adapted = (type(stored), sqlite3.PrepareProtocol) in sqlite3.adapters or hasattr(stored, "__conform__")
+		valid = adapted or isinstance(stored, (str, Buffer))
+	if not valid:
+		raise ValueError(f"Invalid {name} cursor {cursor!r} for field '{field}'")
+
+
 def cursor_paginate_queryset(
-	queryset: Any, *, per_page: int = 20, cursor_field: str = "", after: Any = None, before: Any = None
+	queryset: QuerySet, *, per_page: int = 20, cursor_field: str = "", after: Any = None, before: Any = None
 ) -> CursorPage:
 	"""Cursor-based pagination; efficient for large datasets.
 
-	The queryset should be ordered by `cursor_field` (default: the PK).
+	The cursor field (default: the PK) must be the leading `order_by()` field and must be
+	unique and non-NULL: rows that tie on it are skipped at page boundaries.  The queryset
+	must not be limited, offset, or sliced, since the page window is computed from the cursor.
+	Pages and cursor comparisons follow the field's ordering (an `IPAddressField` pages in
+	numeric address order).
 	"""
 	if per_page < 1:
 		raise ValueError("per_page must be >= 1")
 	if after is not None and before is not None:
 		raise ValueError("after and before are mutually exclusive")
+	if queryset._limit_val is not None or queryset._offset_val is not None:
+		raise ValueError("cursor pagination does not support a limited, offset, or sliced queryset")
 
 	field = cursor_field or queryset.model_cls._pk_name
 	if field not in queryset.model_cls._fields:
 		raise ValueError(f"Unknown cursor field {field!r} on {queryset.model_cls.__name__}")
 
-	column_sql, _ = queryset._resolve_field_reference([field])
+	column_sql, field_obj = queryset._resolve_field_reference([field])
+	for name, cursor in (("after", after), ("before", before)):
+		if cursor is not None:
+			_check_cursor(name, cursor, field, field_obj)
 	if not queryset._order_fields:
 		queryset = queryset.order_by(field)
 	leading_order = queryset._order_fields[0]
-	if leading_order not in (f"{column_sql} ASC", f"{column_sql} DESC"):
+	ordered_sql = field_obj._ordered_sql(column_sql)  # as `order_by()` renders it (an `IPAddressField` carries its collation)
+	if leading_order not in (f"{ordered_sql} ASC", f"{ordered_sql} DESC"):
 		raise ValueError("cursor_field must be the leading order_by() field")
 	descending = leading_order.endswith(" DESC")
 
 	def cursor_value(item: Any) -> Any:
 		"""Extract the cursor from model and projected-value results."""
-		if isinstance(item, dict):
-			return item.get(field)
 		value_fields = queryset._values_fields
+		if value_fields is not None and field not in value_fields:
+			raise ValueError("cursor_field must be included in values()/values_list()")
+		if isinstance(item, dict):
+			return item[field]
 		if value_fields is not None:
-			if field not in value_fields:
-				raise ValueError("cursor_field must be included in values()/values_list()")
 			if queryset._values_flat:
 				return item
 			return item[value_fields.index(field)]

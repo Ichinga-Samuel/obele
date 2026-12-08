@@ -36,11 +36,17 @@ markdown_extensions:
   - toc:
       permalink: true
 
+# Broken links and anchors are warnings, so `mkdocs build --strict` fails on them.
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
 nav:
   - Home: index.md
   - User Guide: user_guide.md
   - Architecture: architecture.md
-  - Reviewer Verification Guide: reviewer_guide.md
   - Migration CLI: cli.md
   - API Reference:
       - ORM: api/orm.md

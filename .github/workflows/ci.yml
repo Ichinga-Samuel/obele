@@ -7,6 +7,10 @@ on:
   pull_request:
     branches: [ "main" ]
 
+# Least privilege: jobs only read the repository; the publish job adds its own id-token permission.
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest

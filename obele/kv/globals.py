@@ -56,37 +56,29 @@ class KV(KVStore):
 		serializer: SerializerMode | tuple[_Dumps, _Loads] = "auto",
 		namespace: str | None = None,
 	) -> KV:
-		"""Return the process-wide singleton, creating it on the first call."""
-		# Fast path - no lock needed for reads.
-		if cls._instance is not None:
+		"""Return the process-wide singleton, creating and initializing it on the first call.
+
+		The instance is fully initialized before it is published, so no caller can observe
+		or re-initialize a half-built store.  Initialization (which creates the table under
+		the database write lock) runs outside the class lock: holding both could deadlock
+		with a thread that is inside `Database.transaction()` and calls `KV(...)`.  When
+		first calls race, the first to finish is published and the others' stores are
+		discarded; later arguments are ignored.
+		"""
+		instance = cls._instance
+		if instance is not None:  # fast path, no lock
+			return instance
+		created = super().__new__(cls)
+		KVStore.__init__(
+			created, table_name, key_type=key_type, enforce_key_type=enforce_key_type, serializer=serializer, namespace=namespace
+		)
+		with cls._lock:
+			if cls._instance is None:
+				cls._instance = created
 			return cls._instance
 
-		with cls._lock:
-			# Double-check after acquiring lock.
-			if cls._instance is not None:
-				return cls._instance
-
-			instance = super().__new__(cls)
-			cls._instance = instance
-		return instance
-
-	def __init__(
-		self,
-		table_name: str = "kv_default",
-		*,
-		key_type: type[Any] | None = None,
-		enforce_key_type: bool = True,
-		serializer: SerializerMode | tuple[_Dumps, _Loads] = "auto",
-		namespace: str | None = None,
-	) -> None:
-		"""Initialize the backing store once; later calls are no-ops."""
-		with type(self)._lock:
-			if getattr(self, "_kv_initialized", False):
-				return
-			super().__init__(
-				table_name=table_name, key_type=key_type, enforce_key_type=enforce_key_type, serializer=serializer, namespace=namespace
-			)
-			self._kv_initialized = True
+	def __init__(self, *args: Any, **kwargs: Any) -> None:
+		"""Do nothing: the singleton is initialized exactly once, inside `__new__`."""
 
 	@classmethod
 	def reset(cls) -> None:
@@ -99,9 +91,7 @@ class KV(KVStore):
 			cls._instance = None
 
 	def __repr__(self) -> str:
-		"""Return a debug representation, flagging the uninitialized state."""
-		if not getattr(self, "_kv_initialized", False):
-			return "<KV (not initialised)>"
+		"""Return a debug representation including the current size."""
 		return (
 			f"<KV table={self._table!r} namespace={self._namespace!r} size={len(self)} "
 			f"key_type={self._resolved_key_type.__name__ if self._resolved_key_type else 'unset'} "

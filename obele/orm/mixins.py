@@ -20,6 +20,12 @@ Compose with `Model` via multiple inheritance:
 
 The async methods (`asave`, `adelete`, ...) inherited from `Model`
 automatically pick up these overrides - no async twins needed here.
+
+List the mixins before `Model` in the bases (as above); placed after it, their
+methods are shadowed by `Model`'s.  Bulk and set-based operations bypass these
+hooks: `bulk_create`, `bulk_update`, `upsert`, and `QuerySet.update` do not stamp
+timestamps, and `QuerySet.delete` removes rows permanently even for a soft-delete
+model (filter and call `update(is_deleted=True, deleted_at=...)` to soft-delete in bulk).
 """
 
 from __future__ import annotations
@@ -30,6 +36,8 @@ from typing import Any, ClassVar, cast
 from .database import awrite
 from .exceptions import RecordNotFoundError
 from .fields import BooleanField, DateTimeField
+from .model import Model
+from .query import QuerySet
 
 
 def _utcnow() -> datetime.datetime:
@@ -46,7 +54,7 @@ class TimestampMixin:
 	def save(self) -> None:
 		"""Stamp `updated_at` (and `created_at` on insert), then save."""
 		now = _utcnow()
-		if not getattr(self, "_persisted", False):
+		if not getattr(self, "_persisted", False) or getattr(self, "pk", None) is None:  # the same test Model.save uses
 			vars(self)["created_at"] = now
 		vars(self)["updated_at"] = now
 		super().save()  # type: ignore[attr-defined]
@@ -64,17 +72,29 @@ class SoftDeleteMixin:
 
 	def delete(self) -> None:
 		"""Soft-delete this instance (mark as deleted, keep the row)."""
-		if getattr(self, "pk", None) is None:
-			raise RecordNotFoundError("Cannot delete an unsaved instance")
-		vars(self)["is_deleted"] = True
-		vars(self)["deleted_at"] = _utcnow()
-		self.save()  # type: ignore[attr-defined]
+		self._set_deleted(True)
 
 	def restore(self) -> None:
 		"""Un-delete a soft-deleted instance."""
-		vars(self)["is_deleted"] = False
-		vars(self)["deleted_at"] = None
-		self.save()  # type: ignore[attr-defined]
+		self._set_deleted(False)
+
+	def _set_deleted(self, deleted: bool) -> None:
+		"""Flip the soft-delete flags on a saved instance and persist them."""
+		if getattr(self, "pk", None) is None or not getattr(self, "_persisted", False):
+			raise RecordNotFoundError(f"Cannot {'delete' if deleted else 'restore'} an unsaved instance")
+		d = vars(self)
+		previous = (d.get("is_deleted"), d.get("deleted_at"))
+		d["is_deleted"] = deleted
+		d["deleted_at"] = _utcnow() if deleted else None
+		try:
+			self.save()  # type: ignore[attr-defined]
+		except BaseException:
+			snapshot = getattr(self, "_snapshot", {})
+			if (snapshot.get("is_deleted"), snapshot.get("deleted_at")) != (d["is_deleted"], d["deleted_at"]):
+				# Nothing was written (validation failed, or the row is gone): the instance must not claim otherwise.
+				# When the snapshot did advance, the write happened and a `post_save` receiver raised: keep the flags.
+				d["is_deleted"], d["deleted_at"] = previous
+			raise
 
 	async def arestore(self) -> None:
 		"""Async version of `restore`."""
@@ -82,8 +102,6 @@ class SoftDeleteMixin:
 
 	def hard_delete(self) -> None:
 		"""Permanently remove this instance from the database."""
-		from .model import Model
-
 		Model.delete(cast(Any, self))
 
 	async def ahard_delete(self) -> None:
@@ -93,22 +111,16 @@ class SoftDeleteMixin:
 	@classmethod
 	def _queryset(cls) -> Any:
 		"""Exclude soft-deleted rows by default."""
-		from .query import QuerySet
-
 		return QuerySet(cast(Any, cls)).filter(is_deleted=False)
 
 	@classmethod
 	def with_deleted(cls) -> Any:
 		"""Return a QuerySet that includes soft-deleted rows."""
-		from .query import QuerySet
-
 		return QuerySet(cast(Any, cls))
 
 	@classmethod
 	def only_deleted(cls) -> Any:
 		"""Return a QuerySet of only soft-deleted rows."""
-		from .query import QuerySet
-
 		return QuerySet(cast(Any, cls)).filter(is_deleted=True)
 
 

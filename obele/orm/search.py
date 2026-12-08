@@ -18,11 +18,11 @@
 
 from __future__ import annotations
 
-import functools
 from typing import TYPE_CHECKING, Any
 
 from .database import Database, athread, awrite
 from .fields import TextField
+from .query import QuerySet, RawSQL, Subquery
 from .sql import quote_sql_string, validate_identifier
 
 if TYPE_CHECKING:
@@ -55,6 +55,12 @@ class SearchIndex:
 		"""Validate the indexed fields, resolve their columns, and pick the FTS table name."""
 		if not fields:
 			raise ValueError("At least one field is required for a search index")
+		# FTS5 row ids are integers: the key column must be an INTEGER PRIMARY KEY (a rowid alias).
+		if model_cls._fields[model_cls._pk_name]._column_type() != "INTEGER":
+			raise TypeError(
+				f"{model_cls.__name__} needs an integer primary key for a search index: FTS5 row ids are integers, "
+				"so a text or UUID key would make every insert into the model table fail"
+			)
 		self.model_cls = model_cls
 		self.fields = fields
 		self.fts_table = fts_table or f"{model_cls.table_name}_fts"
@@ -100,10 +106,29 @@ class SearchIndex:
 		]
 
 	def create(self) -> None:
-		"""Create the FTS5 virtual table (and sync triggers)."""
+		"""Create the FTS5 virtual table (and sync triggers) if missing.
+
+		When the index is created by this call and `content_sync` is on, rows that already
+		exist in the model table are indexed immediately (an FTS5 `rebuild`).  An index that
+		already existed is left as is, unless a sync trigger is missing: the triggers belong
+		to the model table and are dropped with it (`drop_table()`, `drop_all()`), so an index
+		that outlived its table is stale and is rebuilt from the current rows.  With
+		`content_sync=False` the table is standalone: the caller inserts rows into it and
+		`rebuild()` does not read the model table.
+		"""
+		fts = self.fts_table
+		triggers = [f"{fts}_{suffix}" for suffix in ("ai", "ad", "au")]
 		with Database.transaction():
+			names = [fts, *triggers]
+			marks = ", ".join("?" for _ in names)
+			existing = {row["name"] for row in Database.fetchall(f"SELECT name FROM sqlite_master WHERE name IN ({marks})", names)}
+			# A missing table is a new index; missing triggers mean the model table was dropped and
+			# recreated underneath a surviving index, whose rows no longer describe the table.
+			stale = fts not in existing or any(name not in existing for name in triggers)
 			for sql in self._create_sqls():
 				Database.execute(sql)
+			if stale and self.content_sync:
+				self.rebuild()
 
 	async def acreate(self) -> None:
 		"""Async version of `create`."""
@@ -121,7 +146,7 @@ class SearchIndex:
 		await awrite(self.drop)
 
 	def rebuild(self) -> None:
-		"""Rebuild the FTS index from the source table data."""
+		"""Rebuild the FTS index: from the model table when `content_sync` is on, else from its own stored content."""
 		Database.execute(f"INSERT INTO {self.fts_table}({self.fts_table}) VALUES ('rebuild')")
 
 	async def arebuild(self) -> None:
@@ -136,8 +161,39 @@ class SearchIndex:
 		"""Async version of `optimize`."""
 		await awrite(self.optimize)
 
+	def _scope(self) -> tuple[str, list[Any]]:
+		"""Return an `AND ...` clause (and its parameters) limiting matches to the model's default queryset.
+
+		Empty for a plain model.  A model that scopes its default queries, such as
+		`SoftDeleteMixin`, must not have the hidden rows surface through search.
+		"""
+		from .model import Model
+
+		model_cls = self.model_cls
+		if getattr(model_cls._queryset, "__func__", None) is Model._queryset.__func__:
+			return "", []
+		queryset = model_cls._queryset()
+		if not isinstance(queryset, QuerySet):
+			return "", []
+		pk_name = model_cls._pk_name
+		rowid = f"{self.fts_table}.rowid"
+		sliced = queryset._limit_val is not None or queryset._offset_val is not None
+		if queryset._raw_sql is None and not sliced and not queryset._group_by_fields:
+			# Checked per match, by primary key.  A list of every visible key would be handed to FTS5 as
+			# row id lookups: one full-text query for each row of the table.
+			correlated = queryset.filter(**{pk_name: RawSQL(rowid)}).order_by()
+			scope_sql, scope_params = Subquery(correlated, pk_name).as_sql(correlated)
+			return f" AND EXISTS {scope_sql}", scope_params
+		# A sliced, grouped, or combined queryset means something else with one more condition, so its
+		# keys are listed; the unary plus keeps that list from being used for FTS5 row id lookups.
+		scope_sql, scope_params = Subquery(queryset, pk_name).as_sql(queryset)
+		return f" AND +{rowid} IN {scope_sql}", scope_params
+
 	def search(self, query: str, *, limit: int | None = None, offset: int | None = None) -> list[Model]:
 		"""Search the index; returns model instances ordered by relevance.
+
+		Rows hidden by the model's default queryset (soft-deleted rows of a
+		`SoftDeleteMixin` model) are not returned.
 
 		Args:
 		    query: FTS5 match expression (e.g. `"python async"`).
@@ -152,12 +208,13 @@ class SearchIndex:
 			raise ValueError("offset must be >= 0")
 		source = self.model_cls.table_name
 		fts = self.fts_table
+		scope_sql, scope_params = self._scope()
 		sql = (
 			f"SELECT {source}.* FROM {source} "
 			f"INNER JOIN {fts} ON {source}.{self.model_cls._pk_col} = {fts}.rowid "
-			f"WHERE {fts} MATCH ? ORDER BY {fts}.rank"
+			f"WHERE {fts} MATCH ?{scope_sql} ORDER BY {fts}.rank"
 		)
-		params: list[Any] = [query]
+		params: list[Any] = [query, *scope_params]
 		if limit is not None:
 			sql += " LIMIT ?"
 			params.append(limit)
@@ -166,18 +223,19 @@ class SearchIndex:
 				sql += " LIMIT -1"
 			sql += " OFFSET ?"
 			params.append(offset)
-		return [self.model_cls._from_row(dict(row)) for row in Database.fetchall(sql, params)]
+		return self.model_cls._load_rows(Database.fetchall(sql, params))
 
 	async def asearch(self, query: str, **kwargs: Any) -> list[Model]:
 		"""Async version of `search`."""
-		return await athread(functools.partial(self.search, query, **kwargs))
+		return await athread(self.search, query, **kwargs)
 
 	def search_count(self, query: str) -> int:
-		"""Return the number of rows matching the FTS query."""
+		"""Return the number of rows matching the FTS query (rows hidden by the model's default queryset excluded)."""
 		if not query or not query.strip():
 			return 0
 		fts = self.fts_table
-		count = Database.fetch_value(f"SELECT COUNT(*) AS cnt FROM {fts} WHERE {fts} MATCH ?", [query], column="cnt")
+		scope_sql, scope_params = self._scope()
+		count = Database.fetch_value(f"SELECT COUNT(*) FROM {fts} WHERE {fts} MATCH ?{scope_sql}", [query, *scope_params])
 		return int(count or 0)
 
 	async def asearch_count(self, query: str) -> int:

@@ -35,3 +35,6 @@ Thumbs.db
 # Databases
 *.sqlite3
 *.db
+
+# Review handbook evidence (tools/review/build_evidence.py output)
+.review/
